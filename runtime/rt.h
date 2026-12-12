@@ -69,9 +69,12 @@ void gfree(u32 addr);
 
 // ---- HLE / loader
 void hle_init(void);
+void spurs_register(void);   // spurs.c
+void spu_rt_init(void);      // spu_rt.c
 int  hle_resolve_imports(void);
 u32  hle_make_opd(u32 code, u32 toc);
 typedef void (*HleFn)(PPUContext *c);
+void hle_def(const char *name, HleFn fn);                // register an HLE implementation by import name
 u32  hle_internal(const char *name, HleFn fn);           // returns an OPD address for a host function
 u64  hle_call_guest(PPUContext *c, u32 opd, int n, ...);  // call a guest function descriptor
 void load_elf(const char *path);

@@ -11,9 +11,10 @@ system libraries, RSX GPU and lv2 kernel with native implementations.
 
 ## Status
 
-Early: the main CPU code is recompiled and boots on the PC test build as far as the first SPU
-task (engine threads start, archives open, GCM initializes). The game does **not** run yet: nothing
-is drawn and the SPU side is missing.
+Early: the main CPU code and the SPU programs are recompiled, and the PC test build boots through
+engine start-up, resolution and display setup and the first SPURS task sets (texture uploads run on
+recompiled SPU code). The game does **not** run yet: nothing is drawn, and the SPURS job queue /
+lock-free queue that feed the remaining SPU workers are not implemented.
 
 | Step | State |
 | --- | --- |
@@ -21,9 +22,10 @@ is drawn and the SPU side is missing.
 | Map executable: segments, 31 PRX imports / 496 functions, 24 SPU programs | done (`tools/elfinfo.py`) |
 | Ghidra project (Cell PPU, PowerPC 64 BE + Altivec) | done (cross-check only) |
 | PPU recompiler (PPC64 + VMX + Cell ops → C) | done: all 88k functions build for arm64; 722 tested functions match a reference interpreter |
-| SPU recompiler (SPURS jobs/tasks) | not started |
+| SPU recompiler (SPU → C, all 24 images) | done: 145 instruction kinds match a reference model on 29k random cases (`tests/spu_difftest.py`) |
+| SPU runtime + SPURS | tasks/tasksets, event flags, event ports, DMA and atomics; job queue and LFQueue not yet |
 | ELF loader, threads, lv2 syscalls (sync objects, memory, fs, time) | done for boot (`runtime/`) |
-| HLE of PRX modules | partial: sysPrxForUser, cellFs, cellGame, cellSysutil, cellGcmSys, cellAudio (clock), pads, rtc; cellSpurs not yet |
+| HLE of PRX modules | partial: sysPrxForUser, cellFs, cellGame, cellSysutil, cellGcmSys, cellAudio (clock), pads, rtc, cellSpurs (tasks) |
 | SDATA decryption (script archive, licenses) | done (`tools/unsdat.py`) |
 | RSX (cellGcm command buffers) → Vulkan | not started |
 | Data archives (FromSoftware BHD5/BDT) | not started |
@@ -44,9 +46,10 @@ Requirements: Python 3.13+ with `pycryptodome`, Android NDK, optionally Ghidra 1
    python tools/unself.py <disc>/PS3_GAME/USRDIR/EBOOT.BIN game/EBOOT.elf keys/key_vault.cpp
    python tools/elfinfo.py game/EBOOT.elf analysis/eboot_info.json
    ```
-4. Recompile the PPU code to C and build it for arm64 (Android NDK r27+):
+4. Recompile the PPU and SPU code to C and build it for arm64 (Android NDK r27+):
    ```
    python recomp/ppu_gen.py game/EBOOT.elf gen
+   python recomp/spu_gen.py gen/spu $(for f in game/spu/*.elf; do n=$(basename $f .elf | cut -d_ -f2); echo "$n=$f"; done)
    ./build.sh            # -> build/libppu.a
    ```
 5. Decrypt the disc's SDATA files and boot the PC test build:
@@ -56,8 +59,8 @@ Requirements: Python 3.13+ with `pycryptodome`, Android NDK, optionally Ghidra 1
    build/acvd_host.exe game/EBOOT.elf <disc> run/hdd0 run/sdata     # ACVD_LOG=0..3 for detail
    ```
    On Android, `./build.sh` also produces `build/acvd-arm64` with the same arguments.
-6. Optional: differential test on the PC (needs MSVC Build Tools for the host build):
-   `python tests/difftest.py game/EBOOT.elf 300 1`
+6. Optional: differential tests on the PC (needs MSVC Build Tools for the host build):
+   `python tests/difftest.py game/EBOOT.elf 300 1` (PPU) and `python tests/spu_difftest.py 200` (SPU)
 7. Optional: Ghidra cross-check, `bash analysis/import.sh game/EBOOT.elf` (slow).
 
 ## Legal

@@ -198,10 +198,10 @@ H(cellSysutilCheckCallback) { OK(); }
 H(cellVideoOutGetState) {
     u32 s = ARG32(2);
     memset(G + s, 0, 16);
-    wr8(s, 2);        // enabled
+    wr8(s, 0);        // CELL_VIDEO_OUT_OUTPUT_STATE_ENABLED (2 would be PREPARING)
     wr8(s + 1, 1);    // colorSpace RGB
     wr8(s + 8, 2);    // resolutionId 720p
-    wr8(s + 9, 0);    // progressive
+    wr8(s + 9, 1);    // CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE (0 = interlace)
     wr8(s + 11, 2);   // 16:9
     wr16(s + 14, 1);  // 59.94 Hz
     OK();
@@ -603,6 +603,7 @@ void hle_init(void) {
     D(sceNpTrophyCreateContext); D(sceNpTrophyCreateHandle); D(sceNpTrophyRegisterContext); D(sceNpTrophyGetRequiredDiskSpace);
     D(sceNpTrophyUnlockTrophy); D(cellUserInfoGetList); D(cellUserInfoGetStat);
     gcm_register();
+    spurs_register();
     sfo_load();
     // imports first, in table order, so import i has code address HLE_CODE_BASE + 4*i
     for (int i = 0; i < g_import_count; i++) {
@@ -615,4 +616,6 @@ void hle_init(void) {
     int impl = 0;
     for (int i = 0; i < hle_count; i++) impl += hle_fn[i] != NULL;
     LOGW("[hle] %d of %d imported functions implemented (the rest return 0)", impl, hle_count);
+    if (getenv("ACVD_IMPORTS"))
+        for (int i = 0; i < hle_count; i++) LOGE("import %s%s", hle_names[i], hle_fn[i] ? "" : "  (unimplemented)");
 }

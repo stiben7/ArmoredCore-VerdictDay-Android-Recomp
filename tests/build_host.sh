@@ -14,7 +14,8 @@ export CFLAGS="--target=x86_64-pc-windows-msvc ${OPT:--O1} -g -gcodeview -w -fno
 export INC
 mkdir -p build/host
 J=${J:-$(nproc)}
-ls gen/ppu_*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/host/$(basename {} .c).o; if [ ! -f "$o" ] || [ {} -nt "$o" ] || [ runtime/rt.h -nt "$o" ]; then eval "\"$CC\" $CFLAGS $INC -c {} -o $o" && echo "  $o"; fi'
+# generated PPU code depends only on ppu.h; runtime and SPU code also on rt.h / spu_rt.h / spu.h
+ls gen/ppu_*.c gen/spu/*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/host/$(basename {} .c).o; dep=runtime/ppu.h; case {} in gen/ppu_*) ;; *) dep="runtime/rt.h runtime/spu_rt.h runtime/spu.h";; esac; stale=0; [ -f "$o" ] || stale=1; [ {} -nt "$o" ] && stale=1; for d in $dep; do [ $d -nt "$o" ] && stale=1; done; if [ $stale = 1 ]; then eval "\"$CC\" $CFLAGS $INC -c {} -o $o" && echo "  $o"; fi'
 "$CC" --target=x86_64-pc-windows-msvc -fuse-ld=link -g -Wl,-stack:67108864 -Wl,-debug \
   -L "$VC/lib/x64" -L "$SDK/Lib/$SV/ucrt/x64" -L "$SDK/Lib/$SV/um/x64" -o build/acvd_host.exe build/host/*.o
 ls -la build/acvd_host.exe

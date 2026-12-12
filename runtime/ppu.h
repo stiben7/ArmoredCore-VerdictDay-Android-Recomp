@@ -15,7 +15,7 @@ typedef unsigned __int128 u128; typedef __int128 s128;
 
 typedef union {
     u8 u8[16]; s8 s8[16]; u16 u16[8]; s16 s16[8]; u32 u32[4]; s32 s32[4];
-    u64 u64[2]; float f32[4];
+    u64 u64[2]; s64 s64[2]; float f32[4]; double f64[2]; u128 u128;
 } v128;
 
 typedef union { double f; u64 u; s64 s; } fpr_t;

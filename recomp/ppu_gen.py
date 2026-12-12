@@ -271,30 +271,33 @@ def resolve_table(img, fstart, bctr_addr, toc):
                 count = (w & 0xFFFF) + 1
                 break
             a -= 4
-    # 3) rlwinm rI, rS, 2, mb, me: the mask itself bounds the index
-    if count is None and iw >> 26 == 21:
+    # The compare found above may belong to other code, so it is only a minimum: keep taking entries while they
+    # point at code near the jump (a superset of targets only adds labels; a missing one is fatal at run time).
+    need = count if count is not None else 2
+    # 3) rlwinm rI, rS, 2, mb, me: the mask bounds the index
+    limit = 512
+    if iw >> 26 == 21:
         sh, mb, me = (iw >> 11) & 31, (iw >> 6) & 31, (iw >> 1) & 31
         m = mask64(mb + 32, me + 32) & 0xFFFFFFFF
         if sh == 2 and mb > 0 and m:
-            count = (m >> 2) + 1
-    exact = count is not None
-    if count is None:
-        count = 512  # 4) scan: take entries while they point at code near the jump
-    if count > 4096:
+            limit = (m >> 2) + 1
+    limit = max(limit, need)
+    if need > 4096:
         return None
     for base in tbl:
         if base is None or base & 3 or img.off(base) is None:
             continue
         targets = []
-        for k in range(count):
+        for k in range(limit):
             e = img.u32(base + 4 * k)
             if e is None:
                 break
             t = (base + sext(e, 32)) & 0xFFFFFFFF if relative else e
-            if not img.is_code(t) or abs(t - bctr_addr) > (0x40000 if exact else 0x8000):
+            near = 0x40000 if k < need and count is not None else 0x8000
+            if not img.is_code(t) or abs(t - bctr_addr) > near:
                 break
             targets.append(t)
-        if (exact and len(targets) == count) or (not exact and len(targets) >= 2):
+        if len(targets) >= need:
             return targets
     return None
 

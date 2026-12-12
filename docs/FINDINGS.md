@@ -61,5 +61,34 @@
   bind/script.bhd/.bdt as SDATA (NPD v3, flags 0x0100003C; decrypt to BHF3/BDF3 binders).
 - Some switch tables are found through a second pointer: `lwz r30,X(r2)` in the prologue, then
   `lwz r11,d(r30)` at the switch. Following it raised resolved tables from 814 to 1012.
-- Current stop: after GCM init, the main thread creates SPURS tasks and polls for them with
-  30 us sleeps. SPU execution is the next requirement.
+- The same pattern with a mask bound (`rlwinm rI,rS,2,22,29`) or a nearby `cmplwi` on another
+  register under-counted tables; the compare is now only a minimum and entries are taken while they
+  point at nearby code (1054 tables, 505 unresolved `bctr`, mostly import stubs).
+- CellVideoOutState: state 0 = ENABLED (2 = PREPARING), scanMode 1 = PROGRESSIVE (0 = interlace).
+  The engine's resolution switch only accepts 720p as progressive; otherwise it raises a
+  Dantelion2 panic ("It failed in the initialization of resolution") and writes to address 0.
+
+## SPU and SPURS (recomp/spu_gen.py, runtime/spu_rt.c, runtime/spurs.c)
+
+- 24 SPU ELFs are embedded in the EBOOT (file names in game/spu/ use EBOOT file offsets; guest
+  address = offset + 0x10000). Tasks link at 0x3000 (entries 0x3050/0x3070/0x3090), SPURS jobs at
+  0x80 with entry 0xC8 (18 of them), plus a few other images.
+- Each image becomes one C function. Direct branches are gotos; indirect branches (returns, tables,
+  function pointers) go through a switch over every known entry: branch targets, return addresses,
+  `ila` constants and code addresses found in the image's data. A branch outside the image returns
+  to the runtime with the target in `pc`.
+- Registers use the same byte-reversed layout as PPU vectors; the preferred slot is `u32[3]`.
+- The task library reaches the kernel through the taskset context at LS 0x2700: it loads
+  `tasksetMgmtAddr` from 0x2FB8 (= 0x2700) and calls the words at +184 (taskset address), +196
+  (syscall entry, here 0xA70, caught by the runtime) and +212 (task id). The exit code is stored
+  at 0x2FD0 before syscall 0 (exit).
+- Task start registers: r3 = the 16-byte task argument, r4 = { taskset argument, SPURS address }
+  as big-endian doublewords (the task passes doubleword 0 to `cellSpursEventFlagSet`).
+- `_cellSpursTaskAttributeInitialize` as called by the game is (attr, revision, sdk, elf, context,
+  argument*); r9/r10 hold unrelated values.
+- First tasks: spu_00 = "Core_Graphics" server (reads its control block, then waits on a lock-line
+  reservation); spu_01 = copy task (256 KB main memory to RSX local memory in 16 KB DMA chunks,
+  then sets event flag bit 2); spu_02 = four workers fed by a SPURS LFQueue.
+- Current stop: the SPURS job queue (`_cellSpursCreateJobQueue*`, `cellSpursJobQueuePort*`) and
+  `_cellSpursLFQueue*` are not implemented. RPCS3 has no HLE for the job queue (it runs Sony's
+  firmware module), so its format has to come from the game's calls and the job binaries.

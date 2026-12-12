@@ -1,0 +1,429 @@
+// High-level SPURS (libspurs) for the parts the game uses: instances, lv2 event queue ports, event flags,
+// tasksets and tasks. Each SPURS task runs on its own host thread with its own local store; the task's
+// syscalls (exit / yield / wait signal / poll) land on a magic LS address set up in the taskset context.
+//
+// Struct layouts follow the public SDK / RPCS3 (CellSpursTaskset 0x1900, SpursTasksetContext at LS 0x2700).
+// CellSpursTaskAttribute and CellSpursTaskExitCode are opaque in the SDK; the layout used here is our own.
+#include "rt.h"
+#include "spu_rt.h"
+#include <stdlib.h>
+
+#define H(name) static void name(PPUContext *c)
+#define OK() RET(CELL_OK)
+
+#define SPURS_ERR(n) (0x80410700u | (n))   // CELL_SPURS_CORE_ERROR_*
+#define TASK_ERR(n)  (0x80410900u | (n))   // CELL_SPURS_TASK_ERROR_*
+#define E_AGAIN 1
+#define E_INVAL 2
+#define E_STAT  0xF
+#define E_SRCH  5
+#define E_BUSY  0xA
+#define E_NULL  0x11
+#define E_ALIGN 0x10
+
+#define PM_SYSCALL_ADDR 0xA70
+#define CTX 0x2700           // SpursTasksetContext in LS
+#define MAX_TASKS 128
+
+static plat_mutex lk;
+static plat_cond cv;         // any task / event flag / exit code change
+
+// ---------------------------------------------------------------- tasks
+typedef struct Task {
+    u32 taskset, id;
+    u32 elf, exit_container;
+    u8 args[16];
+    SPUThread *spu;
+    plat_thread th;
+    int started, finished, signal;
+    u32 exit_code;
+} Task;
+
+typedef struct Taskset {
+    u32 addr, spurs;
+    u64 args;
+    int shutdown;
+    Task *task[MAX_TASKS];
+    struct Taskset *next;
+} Taskset;
+static Taskset *tasksets;
+
+static Taskset *ts_find(u32 addr) {
+    for (Taskset *t = tasksets; t; t = t->next) if (t->addr == addr) return t;
+    return NULL;
+}
+
+static void bit_set(u32 addr, u32 id, int on) {   // 128-bit big-endian task bitsets in CellSpursTaskset
+    u32 w = addr + 4 * (id / 32), m = 0x80000000u >> (id % 32);
+    u32 v = rd32(w);
+    wr32(w, on ? v | m : v & ~m);
+}
+
+static int task_syscall(SPUThread *s) {
+    Task *t = s->owner;
+    SPUContext *x = &s->ctx;
+    u32 num = x->r[3].u32[3], arg = x->r[4].u32[3];
+    switch (num & 0xF) {
+    case 0: {   // exit
+        u32 code = ls_rd32(x, 0x2FD0);
+        LOGI("[spurs] task %u of taskset 0x%x exits, code 0x%x", t->id, t->taskset, code);
+        plat_mutex_lock(&lk);
+        t->exit_code = code;
+        t->finished = 1;
+        if (t->exit_container) { wr32(t->exit_container, code); wr32(t->exit_container + 4, 1); }
+        bit_set(t->taskset + 0x30, t->id, 0);   // enabled
+        bit_set(t->taskset + 0x00, t->id, 0);   // running
+        plat_cond_broadcast(&cv);
+        plat_mutex_unlock(&lk);
+        return 1;
+    }
+    case 1:     // yield
+        plat_yield();
+        x->r[3] = v_pref(0);
+        return 0;
+    case 2:     // wait signal
+        plat_mutex_lock(&lk);
+        while (!t->signal) plat_cond_wait(&cv, &lk);
+        t->signal = 0;
+        plat_mutex_unlock(&lk);
+        x->r[3] = v_pref(0);
+        return 0;
+    case 3:     // poll: nothing else wants this SPU
+        x->r[3] = v_pref(0);
+        return 0;
+    default:
+        LOGE("[spurs] task %u: syscall %u (arg 0x%x) not supported", t->id, num, arg);
+        x->r[3] = v_pref(0);
+        return 0;
+    }
+}
+
+static int task_stop(SPUThread *s, u32 code) {
+    Task *t = s->owner;
+    LOGE("[spurs] task %u of taskset 0x%x: stop 0x%x at LS 0x%x", t->id, t->taskset, code, s->ctx.pc - 4);
+    return 1;
+}
+
+static void *task_main(void *arg) {
+    Task *t = arg;
+    SPUThread *s = t->spu;
+    spu_run(s, s->ctx.pc);
+    if (!t->finished) {
+        LOGE("[spurs] task %u of taskset 0x%x ended without exiting (status 0x%x)", t->id, t->taskset, s->ctx.status);
+        plat_mutex_lock(&lk);
+        t->finished = 1;
+        bit_set(t->taskset + 0x30, t->id, 0);
+        plat_cond_broadcast(&cv);
+        plat_mutex_unlock(&lk);
+    }
+    return NULL;
+}
+
+static s32 task_create(u32 taskset, u32 id_out, u32 elf, u32 context, const u8 *args16, const u8 *ls_pattern, u32 exit_container) {
+    Taskset *ts = ts_find(taskset);
+    if (!ts) return TASK_ERR(E_SRCH);
+    if (elf & 15) return TASK_ERR(E_ALIGN);
+    if (context) LOGW("[spurs] task context save area 0x%x ignored (tasks keep their own LS)", context);
+    plat_mutex_lock(&lk);
+    u32 id = 0;
+    while (id < MAX_TASKS && ts->task[id]) id++;
+    if (id == MAX_TASKS) { plat_mutex_unlock(&lk); return TASK_ERR(E_AGAIN); }
+    Task *t = calloc(1, sizeof *t);
+    t->taskset = taskset;
+    t->id = id;
+    t->elf = elf;
+    t->exit_container = exit_container;
+    memcpy(t->args, args16, 16);
+    ts->task[id] = t;
+    // CellSpursTaskset::task_info[id]
+    u32 ti = taskset + 0x80 + 48 * id;
+    memcpy(G + ti, args16, 16);
+    wr64(ti + 0x10, elf);
+    wr64(ti + 0x18, context);
+    if (ls_pattern) memcpy(G + ti + 0x20, ls_pattern, 16);
+    bit_set(taskset + 0x30, id, 1);   // enabled
+    bit_set(taskset + 0x10, id, 1);   // ready
+    plat_mutex_unlock(&lk);
+    if (id_out) wr32(id_out, id);
+
+    char name[48];
+    snprintf(name, sizeof name, "task%u@%x", id, taskset);
+    SPUThread *s = spu_thread_new(name);
+    s->owner = t;
+    s->syscall_addr = PM_SYSCALL_ADDR;
+    s->on_syscall = task_syscall;
+    s->on_stop = task_stop;
+    t->spu = s;
+    u32 entry;
+    if (spu_load_elf(s, elf, &entry)) rt_fatal("SPURS task ELF at 0x%x has no compiled image", elf);
+    // taskset context the task library reads (SpursTasksetContext at 0x2700)
+    u8 *ls = s->ctx.ls;
+    memcpy(ls + CTX, G + taskset, 0x80);                    // tempAreaTaskset
+    memcpy(ls + 0x2780, G + ti, 0x30);                      // tempAreaTaskInfo
+    ls_wr32(&s->ctx, 0x27B8, 0);
+    ls_wr32(&s->ctx, 0x27BC, taskset);                      // taskset (u64)
+    ls_wr32(&s->ctx, 0x27C0, 0x100);                        // kernelMgmtAddr
+    ls_wr32(&s->ctx, 0x27C4, PM_SYSCALL_ADDR);              // syscallAddr
+    ls_wr32(&s->ctx, 0x27CC, 0);                            // spuNum
+    ls_wr32(&s->ctx, 0x27D0, 0x1F);                         // dmaTagId
+    ls_wr32(&s->ctx, 0x27D4, id);                           // taskId
+    ls_wr32(&s->ctx, 0x2FB8, CTX);                          // tasksetMgmtAddr
+    ls_wr32(&s->ctx, 0x2FBC, 0x3000);                       // guidAddr
+    // start registers: r3 = task argument, r4 = { taskset args, spurs } (BE doublewords; the task library takes the
+    // taskset argument from doubleword 0, e.g. spu_01 passes it to cellSpursEventFlagSet)
+    SPUContext *x = &s->ctx;
+    for (int i = 0; i < 128; i++) memset(&x->r[i], 0, 16);
+    v128 a;
+    for (int i = 0; i < 16; i++) a.u8[15 - i] = args16[i];
+    x->r[3] = a;
+    x->r[4].u64[1] = ts->args;
+    x->r[4].u64[0] = ts->spurs;
+    x->r[1] = v_pref(0x3FFD0);
+    x->r[0] = v_pref(PM_SYSCALL_ADDR);   // returning from the entry point behaves like exit (r3 = 0)
+    x->pc = entry;
+    t->started = 1;
+    bit_set(taskset + 0x00, id, 1);       // running
+    LOGI("[spurs] task %u created in taskset 0x%x: elf 0x%x (%s) arg %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+         id, taskset, elf, s->img->name, args16[0], args16[1], args16[2], args16[3], args16[4], args16[5], args16[6], args16[7],
+         args16[8], args16[9], args16[10], args16[11], args16[12], args16[13], args16[14], args16[15]);
+    if (plat_thread_create(&t->th, task_main, t, 4 << 20)) rt_fatal("cannot start SPU task thread");
+    return CELL_OK;
+}
+
+// ---------------------------------------------------------------- SPURS instance
+H(_cellSpursAttributeInitialize) {   // (attr, nSpus, spuPriority, ppuPriority, exitIfNoWork)
+    u32 a = ARG32(0);
+    memset(G + a, 0, 512);
+    wr32(a + 0, 1);
+    wr32(a + 4, 0x330000);
+    wr32(a + 8, ARG32(1));
+    wr32(a + 0xC, ARG32(2));
+    wr32(a + 0x10, ARG32(3));
+    G[a + 0x14] = (u8)ARG32(4);
+    OK();
+}
+H(cellSpursAttributeSetNamePrefix) { OK(); }
+H(cellSpursAttributeEnableSpuPrintfIfAvailable) { OK(); }
+H(cellSpursAttributeSetSpuThreadGroupType) { OK(); }
+H(cellSpursAttributeEnableSystemWorkload) { OK(); }
+H(cellSpursAttributeSetMemoryContainerForSpuThread) { OK(); }
+H(cellSpursInitializeWithAttribute) {
+    LOGI("[spurs] instance at 0x%x (%u SPUs)", ARG32(0), rd32(ARG32(1) + 8));
+    OK();
+}
+H(cellSpursInitializeWithAttribute2) { cellSpursInitializeWithAttribute(c); }
+H(cellSpursInitialize) { LOGI("[spurs] instance at 0x%x (%u SPUs)", ARG32(0), ARG32(1)); OK(); }
+H(cellSpursFinalize) { OK(); }
+H(cellSpursGetNumSpuThread) { if (ARG32(1)) wr32(ARG32(1), 6); OK(); }
+H(cellSpursGetSpuThreadGroupId) { if (ARG32(1)) wr32(ARG32(1), 0x1000); OK(); }
+H(cellSpursGetSpuThreadId) { if (ARG32(2)) wr32(ARG32(2), 0); OK(); }
+H(cellSpursSetMaxContention) { OK(); }
+H(cellSpursSetPriorities) { OK(); }
+
+H(cellSpursAttachLv2EventQueue) {    // (spurs, queue, u8 *port, isDynamic)
+    u32 q = ARG32(1), pp = ARG32(2);
+    u32 port = 0;
+    if (ARG32(3)) {
+        for (port = 0x10; port < 64 && !spu_port_free(port); port++) {}
+        if (port == 64) { RET(SPURS_ERR(E_AGAIN)); return; }
+        G[pp] = (u8)port;
+    } else {
+        port = G[pp];
+    }
+    spu_port_connect(port, q);
+    LOGI("[spurs] event queue %u attached to SPU port %u", q, port);
+    OK();
+}
+H(cellSpursDetachLv2EventQueue) { spu_port_disconnect(ARG32(1) & 0xFF); OK(); }
+
+// ---------------------------------------------------------------- event flags (PPU side)
+// CellSpursEventFlag: events u16 @0, direction @0xE, clearMode @0xF.
+H(_cellSpursEventFlagInitialize) {   // (spurs, taskset, flag, clearMode, direction)
+    u32 f = ARG32(2);
+    memset(G + f, 0, 128);
+    G[f + 0xE] = (u8)ARG32(4);
+    G[f + 0xF] = (u8)ARG32(3);
+    wr64(f + 0x70, ARG32(1) ? ARG32(1) : ARG32(0));
+    OK();
+}
+H(cellSpursEventFlagAttachLv2EventQueue) { OK(); }
+H(cellSpursEventFlagDetachLv2EventQueue) { OK(); }
+H(cellSpursEventFlagSet) {
+    plat_mutex_lock(&lk);
+    wr16(ARG32(0), rd16(ARG32(0)) | (u16)ARG32(1));
+    plat_cond_broadcast(&cv);
+    plat_mutex_unlock(&lk);
+    OK();
+}
+H(cellSpursEventFlagClear) {
+    plat_mutex_lock(&lk);
+    wr16(ARG32(0), rd16(ARG32(0)) & ~(u16)ARG32(1));
+    plat_mutex_unlock(&lk);
+    OK();
+}
+static s32 ef_wait(u32 f, u32 pmask, u32 mode, int block) {   // mode: 0 OR, 1 AND
+    u16 want = rd16(pmask);
+    plat_mutex_lock(&lk);
+    for (;;) {
+        u16 ev = rd16(f);
+        int hit = mode ? (ev & want) == want : (ev & want) != 0;
+        if (hit) {
+            wr16(pmask, ev);
+            if (G[f + 0xF] == 0) wr16(f, ev & ~want);   // CELL_SPURS_EVENT_FLAG_CLEAR_AUTO
+            plat_mutex_unlock(&lk);
+            return CELL_OK;
+        }
+        if (!block) { plat_mutex_unlock(&lk); return TASK_ERR(E_BUSY); }
+        plat_cond_timedwait(&cv, &lk, 1000);
+    }
+}
+H(cellSpursEventFlagWait) { RET(ef_wait(ARG32(0), ARG32(1), ARG32(2), 1)); }
+H(cellSpursEventFlagTryWait) { RET(ef_wait(ARG32(0), ARG32(1), ARG32(2), 0)); }
+H(cellSpursEventFlagGetDirection) { wr32(ARG32(1), G[ARG32(0) + 0xE]); OK(); }
+H(cellSpursEventFlagGetClearMode) { wr32(ARG32(1), G[ARG32(0) + 0xF]); OK(); }
+
+// ---------------------------------------------------------------- tasksets
+H(_cellSpursTasksetAttributeInitialize) {   // (attr, revision, sdk, u64 args, priority*, maxContention)
+    u32 a = ARG32(0);
+    memset(G + a, 0, 512);
+    wr32(a + 0, ARG32(1));
+    wr32(a + 4, ARG32(2));
+    wr64(a + 8, ARG(3));
+    if (ARG32(4)) memcpy(G + a + 0x10, G + ARG32(4), 8);
+    wr32(a + 0x18, ARG32(5));
+    wr32(a + 0x20, 0x1900);
+    OK();
+}
+H(cellSpursTasksetAttributeSetName) { wr32(ARG32(0) + 0x1C, ARG32(1)); OK(); }
+H(cellSpursTasksetAttributeSetTasksetSize) { wr32(ARG32(0) + 0x20, ARG32(1)); OK(); }
+H(cellSpursTasksetAttributeEnableClearLS) { wr32(ARG32(0) + 0x24, ARG32(1)); OK(); }
+
+static s32 taskset_create(u32 spurs, u32 ts, u64 args, u32 size, u32 name) {
+    if (!ts) return TASK_ERR(E_NULL);
+    if (ts & 127) return TASK_ERR(E_ALIGN);
+    memset(G + ts, 0, size < 0x1900 ? 0x1900 : size);
+    wr64(ts + 0x60, spurs);
+    wr64(ts + 0x68, args);
+    wr32(ts + 0x1890, size);
+    Taskset *t = calloc(1, sizeof *t);
+    t->addr = ts;
+    t->spurs = spurs;
+    t->args = args;
+    plat_mutex_lock(&lk);
+    Taskset *old = ts_find(ts);   // a taskset struct reused after shutdown
+    if (old) old->addr = 0;
+    t->next = tasksets;
+    tasksets = t;
+    plat_mutex_unlock(&lk);
+    LOGI("[spurs] taskset 0x%x \"%s\" created (args 0x%llx)", ts, name ? rdstr(name) : "", (unsigned long long)args);
+    return CELL_OK;
+}
+H(cellSpursCreateTasksetWithAttribute) {
+    u32 a = ARG32(2);
+    RET(taskset_create(ARG32(0), ARG32(1), rd64(a + 8), rd32(a + 0x20), rd32(a + 0x1C)));
+}
+H(cellSpursCreateTasksetWithAttribute2) { cellSpursCreateTasksetWithAttribute(c); }
+H(cellSpursCreateTaskset) { RET(taskset_create(ARG32(0), ARG32(1), ARG(2), 0x1900, 0)); }
+H(cellSpursShutdownTaskset) {
+    Taskset *t = ts_find(ARG32(0));
+    if (t) t->shutdown = 1;
+    OK();
+}
+H(cellSpursJoinTaskset) {
+    Taskset *t = ts_find(ARG32(0));
+    if (!t) { OK(); return; }
+    plat_mutex_lock(&lk);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        Task *k = t->task[i];
+        while (k && !k->finished) {
+            if (!plat_cond_timedwait(&cv, &lk, 2000000)) continue;
+            LOGW("[spurs] join of taskset 0x%x still waiting for task %u", t->addr, i);
+        }
+    }
+    plat_mutex_unlock(&lk);
+    OK();
+}
+H(cellSpursGetTasksetId) { if (ARG32(1)) wr32(ARG32(1), 0); OK(); }
+H(cellSpursTasksetGetSpursAddress) { wr32(ARG32(1), (u32)rd64(ARG32(0) + 0x60)); OK(); }
+
+// ---------------------------------------------------------------- tasks (PPU side)
+// our CellSpursTaskAttribute layout: elf @0x10, context @0x14, sizeContext @0x18, exitCode container @0x1C,
+// lsPattern @0x20 (16), argument @0x30 (16)
+H(_cellSpursTaskAttributeInitialize) {   // (attr, revision, sdk, elf, context, argument*)
+    u32 a = ARG32(0);
+    LOGD("[spurs] task attribute init: r3..r10 = %x %x %x %x %x %x %x %x", ARG32(0), ARG32(1), ARG32(2), ARG32(3), ARG32(4),
+         ARG32(5), ARG32(6), ARG32(7));
+    for (int k = 4; k < 8; k++) {
+        u32 p = ARG32(k);
+        if (p >= 0x10000 && p < 0xF0000000u)
+            LOGD("[spurs]   *r%d: %08x %08x %08x %08x  %08x %08x %08x %08x", 3 + k, rd32(p), rd32(p + 4), rd32(p + 8), rd32(p + 12),
+                 rd32(p + 16), rd32(p + 20), rd32(p + 24), rd32(p + 28));
+    }
+    memset(G + a, 0, 256);
+    wr32(a + 0, ARG32(1));
+    wr32(a + 4, ARG32(2));
+    wr32(a + 0x10, ARG32(3));
+    wr32(a + 0x14, ARG32(4));
+    // observed call: r7 = context (0 here), r8 = CellSpursTaskArgument* (r9/r10 hold unrelated values)
+    if (ARG32(5)) memcpy(G + a + 0x30, G + ARG32(5), 16);
+    OK();
+}
+H(cellSpursTaskAttributeSetExitCodeContainer) { wr32(ARG32(0) + 0x1C, ARG32(1)); OK(); }
+H(cellSpursCreateTaskWithAttribute) {    // (taskset, id*, attr)
+    u32 a = ARG32(2);
+    RET(task_create(ARG32(0), ARG32(1), rd32(a + 0x10), rd32(a + 0x14), G + a + 0x30, G + a + 0x20, rd32(a + 0x1C)));
+}
+H(cellSpursCreateTask) {                 // (taskset, id*, elf, context, size, lsPattern*, argument*)
+    static const u8 zero[16];
+    RET(task_create(ARG32(0), ARG32(1), ARG32(2), ARG32(3), ARG32(6) ? G + ARG32(6) : zero, ARG32(5) ? G + ARG32(5) : NULL, 0));
+}
+H(cellSpursTaskExitCodeInitialize) { memset(G + ARG32(0), 0, 128); OK(); }
+H(cellSpursTaskExitCodeGet) {            // (container, code*)
+    u32 e = ARG32(0);
+    plat_mutex_lock(&lk);
+    while (!rd32(e + 4)) plat_cond_timedwait(&cv, &lk, 1000);
+    plat_mutex_unlock(&lk);
+    if (ARG32(1)) wr32(ARG32(1), rd32(e));
+    OK();
+}
+H(cellSpursTaskExitCodeTryGet) {
+    u32 e = ARG32(0);
+    if (!rd32(e + 4)) { RET(TASK_ERR(E_BUSY)); return; }
+    if (ARG32(1)) wr32(ARG32(1), rd32(e));
+    OK();
+}
+H(cellSpursSendSignal) {                 // (taskset, id)
+    Taskset *t = ts_find(ARG32(0));
+    u32 id = ARG32(1);
+    if (!t || id >= MAX_TASKS || !t->task[id]) { RET(TASK_ERR(E_SRCH)); return; }
+    plat_mutex_lock(&lk);
+    t->task[id]->signal = 1;
+    bit_set(t->addr + 0x40, id, 1);
+    plat_cond_broadcast(&cv);
+    plat_mutex_unlock(&lk);
+    OK();
+}
+
+void spurs_register(void) {
+    plat_mutex_init(&lk);
+    plat_cond_init(&cv);
+    spu_rt_init();
+#define D(n) hle_def(#n, n)
+    D(_cellSpursAttributeInitialize); D(cellSpursAttributeSetNamePrefix); D(cellSpursAttributeEnableSpuPrintfIfAvailable);
+    D(cellSpursAttributeSetSpuThreadGroupType); D(cellSpursAttributeEnableSystemWorkload);
+    D(cellSpursAttributeSetMemoryContainerForSpuThread); D(cellSpursInitializeWithAttribute);
+    D(cellSpursInitializeWithAttribute2); D(cellSpursInitialize); D(cellSpursFinalize); D(cellSpursGetNumSpuThread);
+    D(cellSpursGetSpuThreadGroupId); D(cellSpursGetSpuThreadId); D(cellSpursSetMaxContention); D(cellSpursSetPriorities);
+    D(cellSpursAttachLv2EventQueue); D(cellSpursDetachLv2EventQueue);
+    D(_cellSpursEventFlagInitialize); D(cellSpursEventFlagAttachLv2EventQueue); D(cellSpursEventFlagDetachLv2EventQueue);
+    D(cellSpursEventFlagSet); D(cellSpursEventFlagClear); D(cellSpursEventFlagWait); D(cellSpursEventFlagTryWait);
+    D(cellSpursEventFlagGetDirection); D(cellSpursEventFlagGetClearMode);
+    D(_cellSpursTasksetAttributeInitialize); D(cellSpursTasksetAttributeSetName); D(cellSpursTasksetAttributeSetTasksetSize);
+    D(cellSpursTasksetAttributeEnableClearLS); D(cellSpursCreateTasksetWithAttribute); D(cellSpursCreateTasksetWithAttribute2);
+    D(cellSpursCreateTaskset); D(cellSpursShutdownTaskset); D(cellSpursJoinTaskset); D(cellSpursGetTasksetId);
+    D(cellSpursTasksetGetSpursAddress);
+    D(_cellSpursTaskAttributeInitialize); D(cellSpursTaskAttributeSetExitCodeContainer); D(cellSpursCreateTaskWithAttribute);
+    D(cellSpursCreateTask); D(cellSpursTaskExitCodeInitialize); D(cellSpursTaskExitCodeGet); D(cellSpursTaskExitCodeTryGet);
+    D(cellSpursSendSignal);
+#undef D
+}

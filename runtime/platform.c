@@ -75,6 +75,9 @@ void plat_decommit(void *p, size_t size) { VirtualFree(p, size, MEM_DECOMMIT); }
 #include <sys/time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
 
 void plat_mutex_init(plat_mutex *m) { pthread_mutex_init(m, NULL); }
 void plat_mutex_lock(plat_mutex *m) { pthread_mutex_lock(m); }
@@ -115,7 +118,27 @@ uint64_t plat_unix_usec(void) {
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
 }
+extern uint8_t *G;
+void (*plat_crash_hook)(void);
+static void crash_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    uintptr_t fa = (uintptr_t)si->si_addr;
+    fprintf(stderr, "\n*** host signal %d, fault address %p", sig, (void *)fa);
+    if (fa >= (uintptr_t)G && fa < (uintptr_t)G + 0x100000000ull) fprintf(stderr, " = guest 0x%08llx", (unsigned long long)(fa - (uintptr_t)G));
+    fprintf(stderr, "\n");
+    if (plat_crash_hook) plat_crash_hook();
+    fflush(stderr);
+    _exit(3);
+}
 uint8_t *plat_reserve(uint64_t size) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
     void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }

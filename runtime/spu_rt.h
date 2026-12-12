@@ -1,0 +1,45 @@
+// SPU runtime: compiled image table, SPU threads (local store + MFC channels).
+#pragma once
+#include "spu.h"
+#include "platform.h"
+#include <setjmp.h>
+
+typedef struct {
+    const char *name;
+    u32 lo, hi, entry;        // text range and entry point as linked
+    const u8 *text;           // text bytes, to recognise the image in local store
+    void (*fn)(SPUContext *);
+} SPUImage;
+
+extern const SPUImage spu_images[];
+extern const int spu_image_count;
+
+typedef struct SPUThread SPUThread;
+struct SPUThread {
+    SPUContext ctx;
+    const SPUImage *img;
+    char name[48];
+    // MFC
+    u32 mfc_lsa, mfc_eah, mfc_eal, mfc_size, mfc_tag;
+    u32 tag_mask, atomic_stat;
+    u32 rsv_addr;             // getllar reservation: line address | 1 (0 = none)
+    u8 rsv_data[128];
+    // events / mailboxes
+    u32 event_mask, out_mbox, in_mbox[4], in_mbox_n;
+    // owner hooks: syscall at a magic LS address, stop-and-signal
+    u32 syscall_addr;
+    int (*on_syscall)(SPUThread *t);           // nonzero ends the thread; else continues at $lr
+    int (*on_stop)(SPUThread *t, u32 code);    // nonzero ends the thread
+    void *owner;
+    int done;
+    jmp_buf exit_jb;
+};
+
+SPUThread *spu_thread_new(const char *name);
+void spu_thread_free(SPUThread *t);
+int  spu_load_elf(SPUThread *t, u32 ea_elf, u32 *entry);   // copies PT_LOAD segments into LS, finds the image
+void spu_run(SPUThread *t, u32 pc);                         // runs until exit / stop
+_Noreturn void spu_thread_exit(SPUThread *t);
+void spu_port_connect(u32 port, u32 queue);                  // SPU thread event port -> lv2 event queue
+void spu_port_disconnect(u32 port);
+int  spu_port_free(u32 port);
