@@ -45,3 +45,21 @@
   stores are not committed in 32-bit 970 mode). tests/ppcref.py is an independent interpreter.
   Result: 722 functions (541 random + 181 FP/VMX-heavy) match; the only difference seen is the
   NaN sign on the x86 host (PPC and arm64 both produce 0x7FC00000).
+
+## Boot path (runtime/)
+
+- Imports: 496 functions in 31 modules; names come from FNIDs (SHA-1 of name + suffix, first
+  4 bytes little-endian). Each stub slot gets a descriptor whose code address is in 0xFF000000+,
+  which the dispatcher routes to HLE.
+- Startup matches lv2: r3..r10 = argc, argv (u64 pointers), envp, envc, thread id, TLS image
+  address/file size/memory size; r11 = entry descriptor, r12 = malloc page size. TLS block =
+  0x30-byte system area + image, r13 = block + 0x7030. The engine (FromSoftware "Dantelion2")
+  reads argv[0], so it must be "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN".
+- CellFsStat is 0x34 bytes: its 64-bit fields are only 4-byte aligned (a 0x38-byte layout
+  overwrote the fd stored right after it).
+- Data: bind/dvdbnd5_layer0.bhd + dvdbnd_layer0.bdt (5.5 GB BHD5/BDT archive), and
+  bind/script.bhd/.bdt as SDATA (NPD v3, flags 0x0100003C; decrypt to BHF3/BDF3 binders).
+- Some switch tables are found through a second pointer: `lwz r30,X(r2)` in the prologue, then
+  `lwz r11,d(r30)` at the switch. Following it raised resolved tables from 814 to 1012.
+- Current stop: after GCM init, the main thread creates SPURS tasks and polls for them with
+  30 us sleeps. SPU execution is the next requirement.

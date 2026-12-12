@@ -124,17 +124,18 @@ X31_NO_GPR = {0, 32, 151, 215, 407, 149, 183, 247, 439, 181, 150, 214, 231, 487,
               278, 246, 86, 54, 1014, 982, 4, 68, 662, 918, 660, 663, 695, 727, 759, 983, 647, 679, 903, 935, 822}
 
 
-def find_def(img, start, addr, reg, limit=24):
-    """Walk back from addr-4 (not past start) to the instruction that writes `reg`."""
+def find_def(img, start, addr, reg, limit=24, through_calls=False):
+    """Walk back from addr-4 to the instruction that writes `reg`.
+    through_calls: reg is callee-saved (r14-r31), so calls do not change it; search back to `start`."""
     a = addr - 4
-    while addr - a <= limit * 4:
+    while addr - a <= limit * 4 and (not through_calls or a >= start):
         w = img.u32(a)
         op = w >> 26
         rd = (w >> 21) & 31
         ra = (w >> 16) & 31
         kind, _ = flow(a, w)
         if kind != "normal":
-            if kind in ("cjump", "jump"):
+            if kind in ("cjump", "jump") or through_calls:
                 a -= 4
                 continue
             return None, None
@@ -149,6 +150,8 @@ def find_def(img, start, addr, reg, limit=24):
                 writes = ra
             elif xo not in X31_NO_GPR:
                 writes = rd
+        if writes == reg and through_calls and op == 58 and ra == 1:
+            writes = None  # epilogue restore of a callee-saved register
         if writes == reg:
             return a, w
         a -= 4
@@ -212,6 +215,20 @@ def resolve_table(img, fstart, bctr_addr, toc):
         return None
     if bw >> 26 == 32 and (bw >> 16) & 31 == 2:  # lwz rT, d(r2): TOC base unknown here, try each
         tbl = [img.u32((t + sext(bw & 0xFFFF, 16)) & 0xFFFFFFFF) for t in [toc] + [x for x in img.tocs if x != toc]]
+    elif bw >> 26 == 32 and (bw >> 16) & 31 != 0:
+        # lwz rT, d(rB) with rB = lwz rB, X(r2): table pointer stored in a data block the TOC points to
+        rb = (bw >> 16) & 31
+        pa, pw = find_def(img, fstart, ba, rb, limit=1024, through_calls=rb >= 14)
+        if pw is None or pw >> 26 != 32 or (pw >> 16) & 31 != 2:
+            return None
+        tbl = []
+        for t in [toc] + [x for x in img.tocs if x != toc]:
+            p = img.u32((t + sext(pw & 0xFFFF, 16)) & 0xFFFFFFFF)
+            if p is None:
+                continue
+            v = img.u32((p + sext(bw & 0xFFFF, 16)) & 0xFFFFFFFF)
+            if v is not None:
+                tbl.append(v)
     elif bw >> 26 == 14:  # addi rT, rS, lo  after lis
         lo = sext(bw & 0xFFFF, 16)
         ha, hw = find_def(img, fstart, ba, (bw >> 16) & 31)

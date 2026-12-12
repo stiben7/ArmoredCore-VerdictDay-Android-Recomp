@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build recompiled PPU code + runtime for arm64 Android.
+# Build recompiled PPU code + runtime for arm64 Android (static lib + adb test executable).
 # usage: ./build.sh [gen dir] [out .a]   (default gen -> build/libppu.a)
 set -e
 NDK=${NDK:-/c/android-ndk-r30}
@@ -11,7 +11,10 @@ J=${J:-$(nproc)}
 CFLAGS="--target=aarch64-linux-android30 -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off -w -Iruntime -I$GEN"
 mkdir -p build/obj
 export CC CFLAGS
-ls "$GEN"/ppu_*.c runtime/ppu_core.c | xargs -P "$J" -I{} sh -c 'o=build/obj/$(basename {} .c).o; if [ ! -f "$o" ] || [ {} -nt "$o" ]; then "$CC" $CFLAGS -c {} -o "$o" && echo "  $o"; fi'
+ls "$GEN"/ppu_*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/obj/$(basename {} .c).o; if [ ! -f "$o" ] || [ {} -nt "$o" ]; then "$CC" $CFLAGS -c {} -o "$o" && echo "  $o"; fi'
 rm -f "$OUT"
-"$AR" rcs "$OUT" build/obj/*.o
+"$AR" rcs "$OUT" $(ls build/obj/*.o | grep -v '/main.o$')
 ls -la "$OUT"
+# command-line test binary for adb (push with the game files and run from /data/local/tmp)
+"$CC" --target=aarch64-linux-android30 -o build/acvd-arm64 build/obj/main.o "$OUT" -lm
+ls -la build/acvd-arm64

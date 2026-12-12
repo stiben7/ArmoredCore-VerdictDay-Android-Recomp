@@ -11,8 +11,9 @@ system libraries, RSX GPU and lv2 kernel with native implementations.
 
 ## Status
 
-Early: the main CPU code is recompiled and verified, but nothing boots yet. The game does
-**not** run.
+Early: the main CPU code is recompiled and boots on the PC test build as far as the first SPU
+task (engine threads start, archives open, GCM initializes). The game does **not** run yet: nothing
+is drawn and the SPU side is missing.
 
 | Step | State |
 | --- | --- |
@@ -21,7 +22,9 @@ Early: the main CPU code is recompiled and verified, but nothing boots yet. The 
 | Ghidra project (Cell PPU, PowerPC 64 BE + Altivec) | done (cross-check only) |
 | PPU recompiler (PPC64 + VMX + Cell ops → C) | done: all 88k functions build for arm64; 722 tested functions match a reference interpreter |
 | SPU recompiler (SPURS jobs/tasks) | not started |
-| lv2 syscalls + HLE of PRX modules (cellFs, cellSpurs, cellAudio, cellSail, ...) | not started |
+| ELF loader, threads, lv2 syscalls (sync objects, memory, fs, time) | done for boot (`runtime/`) |
+| HLE of PRX modules | partial: sysPrxForUser, cellFs, cellGame, cellSysutil, cellGcmSys, cellAudio (clock), pads, rtc; cellSpurs not yet |
+| SDATA decryption (script archive, licenses) | done (`tools/unsdat.py`) |
 | RSX (cellGcm command buffers) → Vulkan | not started |
 | Data archives (FromSoftware BHD5/BDT) | not started |
 | Android APK, input, audio | not started |
@@ -46,9 +49,16 @@ Requirements: Python 3.13+ with `pycryptodome`, Android NDK, optionally Ghidra 1
    python recomp/ppu_gen.py game/EBOOT.elf gen
    ./build.sh            # -> build/libppu.a
    ```
-5. Optional: differential test on the PC (needs MSVC Build Tools for the host build):
+5. Decrypt the disc's SDATA files and boot the PC test build:
+   ```
+   python tools/unsdat.py <RPCS3 key_vault.h> --tree <disc> run/sdata
+   tests/build_host.sh
+   build/acvd_host.exe game/EBOOT.elf <disc> run/hdd0 run/sdata     # ACVD_LOG=0..3 for detail
+   ```
+   On Android, `./build.sh` also produces `build/acvd-arm64` with the same arguments.
+6. Optional: differential test on the PC (needs MSVC Build Tools for the host build):
    `python tests/difftest.py game/EBOOT.elf 300 1`
-6. Optional: Ghidra cross-check, `bash analysis/import.sh game/EBOOT.elf` (slow).
+7. Optional: Ghidra cross-check, `bash analysis/import.sh game/EBOOT.elf` (slow).
 
 ## Legal
 

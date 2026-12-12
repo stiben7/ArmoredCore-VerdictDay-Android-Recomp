@@ -23,3 +23,5 @@ gen/
 *.pcode
 *.pcode.gz
 __pycache__/
+ref/
+run/

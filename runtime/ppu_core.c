@@ -49,15 +49,8 @@ void ppu_unimpl(PPUContext *c, u32 addr, u32 insn) {
 }
 
 // Cell timebase runs at 79.8 MHz.
-#ifdef _WIN32
-u64 ppu_timebase(void) { return 0; }  // host test builds only
-#else
-u64 ppu_timebase(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (u64)ts.tv_sec * 79800000ull + (u64)ts.tv_nsec * 798ull / 10000ull;
-}
-#endif
+uint64_t plat_usec(void);
+u64 ppu_timebase(void) { return plat_usec() * 798 / 10; }  // 79.8 MHz
 
 double ppu_fres(double x) { return (double)(1.0f / (float)x); }
 double ppu_frsqrte(double x) { return 1.0 / sqrt(x); }
