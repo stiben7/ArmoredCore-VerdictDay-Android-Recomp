@@ -1,0 +1,25 @@
+# Game files, keys, Ghidra databases and generated code never go in the repo.
+# Everything derived from the game stays on the owner's machine.
+game/
+keys/
+analysis/ghidra/
+analysis/out/
+analysis/eboot_info.json
+analysis/*.log
+build/
+gen/
+*.elf
+*.self
+*.sprx
+*.prx
+*.BIN
+*.bin
+*.sdat
+*.edat
+*.bhd
+*.bdt
+*.pam
+*.iso
+*.pcode
+*.pcode.gz
+__pycache__/

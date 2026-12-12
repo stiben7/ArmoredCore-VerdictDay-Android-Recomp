@@ -1,0 +1,51 @@
+# Armored Core: Verdict Day — Android (arm64) static recompilation
+
+An attempt to run the PS3 game **Armored Core: Verdict Day** (BLES01898, EU) natively on
+arm64 Android handhelds (target: AYN Odin 2 Portal, Snapdragon 8 Gen 2, 8 GB) by
+**statically recompiling** the game's Cell PPU and SPU code to C and replacing the PS3
+system libraries, RSX GPU and lv2 kernel with native implementations.
+
+> **No game files are included and none ever will be.** You need your own copy of the
+> game. Everything extracted or decrypted from it (EBOOT, SPU images, Ghidra databases,
+> generated code) stays on your machine; see `.gitignore`.
+
+## Status
+
+Early: tooling and analysis. The game does **not** run yet.
+
+| Step | State |
+| --- | --- |
+| Decrypt EBOOT.BIN (retail disc SELF) to ELF | done (`tools/unself.py`) |
+| Map executable: segments, 31 PRX imports / 496 functions, 24 SPU programs | done (`tools/elfinfo.py`) |
+| Ghidra project (Cell PPU, PowerPC 64 BE + Altivec) | in progress |
+| PPU recompiler (p-code → C) | not started |
+| SPU recompiler (SPURS jobs/tasks) | not started |
+| lv2 syscalls + HLE of PRX modules (cellFs, cellSpurs, cellAudio, cellSail, ...) | not started |
+| RSX (cellGcm command buffers) → Vulkan | not started |
+| Data archives (FromSoftware BHD5/BDT) | not started |
+| Android APK, input, audio | not started |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the plan and
+[docs/FINDINGS.md](docs/FINDINGS.md) for what has been learned about the executable.
+
+## Getting started (your own disc dump)
+
+Requirements: Python 3 with `pycryptodome`, Ghidra 12.x, JDK 21+.
+
+1. Mount your ISO (or use your extracted disc folder).
+2. Get the decryption key table: download RPCS3's `rpcs3/Crypto/key_vault.cpp` into `keys/`
+   (not distributed here).
+3. Decrypt:
+   ```
+   python tools/unself.py <disc>/PS3_GAME/USRDIR/EBOOT.BIN game/EBOOT.elf keys/key_vault.cpp
+   python tools/elfinfo.py game/EBOOT.elf analysis/eboot_info.json
+   ```
+4. Analyze: `bash analysis/import.sh game/EBOOT.elf` (takes a long time; ~27 MB of PPU code).
+
+## Legal
+
+This project contains only original tooling and runtime code. It does not contain or
+distribute Sony or FromSoftware code, keys, firmware or game assets. Armored Core is a
+trademark of FromSoftware / Bandai Namco. Use only with a copy of the game you own.
+
+Built with the help of an AI assistant, primarily Claude.
