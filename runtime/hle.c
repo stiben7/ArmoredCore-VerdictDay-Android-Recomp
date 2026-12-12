@@ -35,10 +35,12 @@ int hle_call(PPUContext *c, u32 addr) {
     if ((int)i >= hle_count) return 0;
     if (!hle_seen[i]) {
         hle_seen[i] = 1;
-        if (hle_fn[i]) LOGI("[hle] %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)", hle_names[i], (unsigned long long)ARG(0),
-                            (unsigned long long)ARG(1), (unsigned long long)ARG(2), (unsigned long long)ARG(3));
-        else LOGW("[hle] UNIMPLEMENTED %s(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0", hle_names[i], (unsigned long long)ARG(0),
-                  (unsigned long long)ARG(1), (unsigned long long)ARG(2), (unsigned long long)ARG(3));
+        if (hle_fn[i]) LOGI("[hle] %s(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx)", hle_names[i], (unsigned long long)ARG(0),
+                            (unsigned long long)ARG(1), (unsigned long long)ARG(2), (unsigned long long)ARG(3),
+                            (unsigned long long)ARG(4), (unsigned long long)ARG(5));
+        else LOGW("[hle] UNIMPLEMENTED %s(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0", hle_names[i], (unsigned long long)ARG(0),
+                  (unsigned long long)ARG(1), (unsigned long long)ARG(2), (unsigned long long)ARG(3), (unsigned long long)ARG(4),
+                  (unsigned long long)ARG(5));
     } else {
         LOGD("[hle] %s(0x%llx, 0x%llx, 0x%llx)", hle_names[i], (unsigned long long)ARG(0), (unsigned long long)ARG(1), (unsigned long long)ARG(2));
     }
@@ -564,8 +566,9 @@ H(sceNpTrophyRegisterContext) {
 }
 H(sceNpTrophyGetRequiredDiskSpace) { wr64(ARG32(2), 0); OK(); }
 H(sceNpTrophyUnlockTrophy) { if (ARG32(3)) wr32(ARG32(3), (u32)-1); OK(); }
-H(cellUserInfoGetList) { if (ARG32(0)) wr32(ARG32(0), 1); if (ARG32(1)) { memset(G + ARG32(1), 0, 64 * 4); wr32(ARG32(1), 1); } if (ARG32(2)) wr32(ARG32(2), 1); OK(); }
-H(cellUserInfoGetStat) { u32 s = ARG32(1); memset(G + s, 0, 0x24); wr32(s, 1); memcpy(G + s + 4, "Pilot", 5); OK(); }
+// CellUserInfoUserList = u32 userId[16] (CELL_USERINFO_USER_MAX); CellUserInfoUserStat = { u32 id; char name[65]; } (0x48)
+H(cellUserInfoGetList) { if (ARG32(0)) wr32(ARG32(0), 1); if (ARG32(1)) { memset(G + ARG32(1), 0, 16 * 4); wr32(ARG32(1), 1); } if (ARG32(2)) wr32(ARG32(2), 1); OK(); }
+H(cellUserInfoGetStat) { u32 s = ARG32(1); memset(G + s, 0, 0x48); wr32(s, 1); memcpy(G + s + 4, "Pilot", 5); OK(); }
 
 // ------------------------------------------------------------------ init
 void hle_init(void) {

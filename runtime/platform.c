@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "platform.h"
 #include <time.h>
 #include <stdio.h>
@@ -46,8 +47,62 @@ uint64_t plat_unix_usec(void) {
 }
 extern uint8_t *G;
 void (*plat_crash_hook)(void);
+// ---- debug watchpoint (Windows only): ACVD_WATCH=<guest hex addr> reports every guest write to that word with the
+// writing guest thread's back-chain. The page is kept read-only; a write fault is logged, the page is opened for one
+// single-stepped host instruction, then closed again.
+static uint32_t watch_addr;
+static volatile LONG watch_armed;
+static __declspec(thread) int watch_step;
+static void watch_protect(void) {
+    DWORD old;
+    if (VirtualProtect(G + (watch_addr & ~0xFFFu), 0x1000, PAGE_READONLY, &old)) watch_armed = 1;
+}
+static DWORD WINAPI watch_thread(LPVOID p) {
+    (void)p;
+    for (;;) {   // the page may be committed later; (re)arm whenever it is readable and writable
+        MEMORY_BASIC_INFORMATION mi;
+        if (!watch_armed && VirtualQuery(G + watch_addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.Protect == PAGE_READWRITE) {
+            fprintf(stderr, "[watch] armed on guest 0x%08x (value now 0x%08x)\n", watch_addr,
+                    __builtin_bswap32(*(uint32_t *)(G + watch_addr)));
+            watch_protect();
+        }
+        Sleep(1);
+    }
+    return 0;
+}
+void (*plat_watch_hook)(void);
+void plat_watch_init(void) {
+    const char *w = getenv("ACVD_WATCH");
+    if (!w) return;
+    watch_addr = (uint32_t)strtoul(w, NULL, 16) & ~3u;
+    CreateThread(NULL, 0, watch_thread, NULL, 0, NULL);
+}
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS *e) {
     DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_SINGLE_STEP && watch_step) {
+        if (watch_step == 2)
+            fprintf(stderr, "[watch]   -> word is now 0x%08x\n", __builtin_bswap32(*(uint32_t *)(G + watch_addr)));
+        watch_step = 0;
+        watch_protect();
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION && watch_armed && e->ExceptionRecord->ExceptionInformation[0] == 1) {
+        uintptr_t fa = (uintptr_t)e->ExceptionRecord->ExceptionInformation[1];
+        if (fa >= (uintptr_t)G + (watch_addr & ~0xFFFu) && fa < (uintptr_t)G + (watch_addr & ~0xFFFu) + 0x1000) {
+            DWORD old;
+            int hit = fa + 64 > (uintptr_t)G + watch_addr && fa < (uintptr_t)G + watch_addr + 4;
+            if (hit) {
+                fprintf(stderr, "[watch] write to guest 0x%08llx (word now 0x%08x) at exe+0x%llx\n", (unsigned long long)(fa - (uintptr_t)G),
+                        __builtin_bswap32(*(uint32_t *)(G + watch_addr)),
+                        (unsigned long long)((uintptr_t)e->ContextRecord->Rip - (uintptr_t)GetModuleHandleA(NULL)));
+                if (plat_watch_hook) plat_watch_hook();
+            }
+            VirtualProtect(G + (watch_addr & ~0xFFFu), 0x1000, PAGE_READWRITE, &old);
+            watch_step = hit ? 2 : 1;
+            e->ContextRecord->EFlags |= 0x100;   // trap flag: re-protect after this instruction
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
         code != EXCEPTION_STACK_OVERFLOW)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -79,6 +134,8 @@ void plat_decommit(void *p, size_t size) { VirtualFree(p, size, MEM_DECOMMIT); }
 #include <stdio.h>
 #include <string.h>
 
+void (*plat_watch_hook)(void);
+void plat_watch_init(void) {}   // ACVD_WATCH is a Windows-only debugging aid
 void plat_mutex_init(plat_mutex *m) { pthread_mutex_init(m, NULL); }
 void plat_mutex_lock(plat_mutex *m) { pthread_mutex_lock(m); }
 void plat_mutex_unlock(plat_mutex *m) { pthread_mutex_unlock(m); }

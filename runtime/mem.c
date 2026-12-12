@@ -56,6 +56,7 @@ static void area_init(Area *a, u32 base, u32 size) {
 
 void mem_init(void) {
     G = plat_reserve(0x100000000ull);
+    { extern void plat_watch_init(void); plat_watch_init(); }
     if (!G) rt_fatal("cannot reserve 4 GB guest space");
     plat_mutex_init(&commit_lock);
     area_init(&areas[0], AREA_MAIN_BASE, AREA_MAIN_SIZE);

@@ -160,6 +160,12 @@ static s32 task_create(u32 taskset, u32 id_out, u32 elf, u32 context, const u8 *
     u8 *ls = s->ctx.ls;
     memcpy(ls + CTX, G + taskset, 0x80);                    // tempAreaTaskset
     memcpy(ls + 0x2780, G + ti, 0x30);                      // tempAreaTaskInfo
+    // SpursKernelContext bits the task library checks (spurs @0x1C0, spuNum @0x1C8, moduleId "TK" @0x1E8: the
+    // library's context check fails every queue/event call with 0x80410909 without it)
+    ls_wr32(&s->ctx, 0x1C0, 0);
+    ls_wr32(&s->ctx, 0x1C4, (u32)ts->spurs);
+    ls[0x1E8] = 'T';   // LS holds guest bytes in big-endian order, like G
+    ls[0x1E9] = 'K';
     ls_wr32(&s->ctx, 0x27B8, 0);
     ls_wr32(&s->ctx, 0x27BC, taskset);                      // taskset (u64)
     ls_wr32(&s->ctx, 0x27C0, 0x100);                        // kernelMgmtAddr
@@ -392,16 +398,143 @@ H(cellSpursTaskExitCodeTryGet) {
     if (ARG32(1)) wr32(ARG32(1), rd32(e));
     OK();
 }
-H(cellSpursSendSignal) {                 // (taskset, id)
-    Taskset *t = ts_find(ARG32(0));
-    u32 id = ARG32(1);
-    if (!t || id >= MAX_TASKS || !t->task[id]) { RET(TASK_ERR(E_SRCH)); return; }
+static s32 send_signal(u32 taskset, u32 id) {
+    Taskset *t = ts_find(taskset);
+    if (!t || id >= MAX_TASKS || !t->task[id]) {
+        LOGW("[spurs] signal to unknown task %u of taskset 0x%x", id, taskset);
+        return TASK_ERR(E_SRCH);
+    }
     plat_mutex_lock(&lk);
     t->task[id]->signal = 1;
     bit_set(t->addr + 0x40, id, 1);
     plat_cond_broadcast(&cv);
     plat_mutex_unlock(&lk);
-    OK();
+    return CELL_OK;
+}
+H(cellSpursSendSignal) { RET(send_signal(ARG32(0), ARG32(1))); }   // (taskset, id)
+
+// ---------------------------------------------------------------- LFQueue (CellSyncLFQueue layout, PPU -> SPU)
+// Ported from RPCS3's cellSync (GetPushPointer / CompletePushPointer). The SPU side pops with its own library
+// code through lock-line atomics; a task that finds the queue empty records its id in m_hs1[] and waits for a
+// signal, which CompletePushPointer sends to (m_eaSignal = taskset, id).
+// Offsets: pop1 {h1,h2,h3,h4} @0, push1 {h5,h6,h7,h8} @8, size @0x10, depth @0x14, buffer @0x18, bs @0x20,
+// direction @0x24, v1 @0x28, init @0x2C, push2 @0x30, hs1[15] @0x32, pop2 @0x50, hs2[15] @0x52,
+// eaSignal @0x70, v2 @0x78, eq_id @0x7C.
+static u16 be16(const void *p) { u16 v; memcpy(&v, p, 2); return __builtin_bswap16(v); }
+static void put16(void *p, u16 v) { v = __builtin_bswap16(v); memcpy(p, &v, 2); }
+
+static s32 lfq_init(u32 owner, u32 q, u32 buf, u32 size, u32 depth, u32 dir) {
+    if (!q || (size && !buf)) return TASK_ERR(E_NULL);
+    if (size > 0x4000 || (size & 15) || !depth || depth > 0x7FFF || dir > 3) return TASK_ERR(E_INVAL);
+    if ((q & 127) || (buf & 15)) return TASK_ERR(E_ALIGN);
+    u16 h3 = rd16(q + 4), h7 = rd16(q + 12);
+    memset(G + q, 0, 128);
+    wr32(q + 0x10, size);
+    wr32(q + 0x14, depth);
+    wr64(q + 0x18, buf);
+    wr32(q + 0x24, dir);
+    wr64(q + 0x70, owner);
+    if (dir == 3) {
+        wr64(q + 0x18, buf | 1);
+        G[q + 0x20] = G[q + 0x21] = 0xFF;
+        wr32(q + 0x28, 0xFFFFFFFF);
+        wr16(q + 0x30, 0xFFFF);
+        wr16(q + 0x50, 0xFFFF);
+    } else {
+        wr16(q + 4, h3);
+        wr16(q + 12, h7);
+        wr32(q + 0x20, 0xFFFFFFFF);
+    }
+    LOGI("[spurs] LFQueue 0x%x: %u x 0x%x bytes at 0x%x, direction %u, owner 0x%x", q, depth, size, buf, dir, owner);
+    return CELL_OK;
+}
+
+static s32 lfq_get_push_pointer(u32 q, s32 *pos, int blocking) {
+    const s32 depth = (s32)rd32(q + 0x14);
+    u64 *p1 = (u64 *)(G + q + 8);
+    for (;;) {
+        u64 old = __atomic_load_n(p1, __ATOMIC_SEQ_CST), nw = old;
+        u8 *b = (u8 *)&nw;
+        s32 h8 = (s16)be16(b + 6);
+        s32 used = h8 - be16(G + q);   // pop1.h1
+        if (used < 0) used += depth * 2;
+        if (used < depth) {
+            *pos = h8;
+            put16(b + 6, (u16)(h8 + 1 >= depth * 2 ? 0 : h8 + 1));
+            if (__atomic_compare_exchange_n(p1, &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return CELL_OK;
+            continue;
+        }
+        if (!blocking) return TASK_ERR(E_AGAIN);
+        plat_usleep(20);   // full: the SPU consumers free a slot
+    }
+}
+
+static s32 lfq_complete_push_pointer(u32 q, s32 pointer) {
+    const s32 depth = (s32)rd32(q + 0x14);
+    u16 *p2 = (u16 *)(G + q + 0x30);
+    u32 *p3 = (u32 *)(G + q + 8);
+    for (;;) {
+        u16 old2 = __atomic_load_n(p2, __ATOMIC_SEQ_CST), nw2 = old2;
+        u32 old3 = __atomic_load_n(p3, __ATOMIC_SEQ_CST), nw3 = old3;
+        u16 pack = be16(&old2);
+        s32 h5 = be16((u8 *)&old3), h6 = be16((u8 *)&old3 + 2);
+        s32 var1 = pointer - h5;
+        if (var1 < 0) var1 += depth * 2;
+        s32 var2 = (s32)(s16)rd16(q + 6) - rd16(q);   // pop1.h4 - pop1.h1
+        if (var2 < 0) var2 += depth * 2;
+        s32 var9_ = 15 - var1;
+        var9_ = (var9_ & 0x30) ? 0 : 1 << var9_;
+        u16 inv = (u16)~(var9_ | h6);
+        s32 var9 = inv ? __builtin_clz((u32)inv) - 16 : 16;
+        s32 var5 = h6 | var9_;
+        var5 = (var9 & 0x30) ? 0 : var5 << var9;
+        s32 var3 = h5 + var9;
+        if (var3 >= depth * 2) var3 -= depth * 2;
+        s32 var4 = ((pack >> 10) & 0x1F) - ((pack >> 5) & 0x1F);
+        if (var4 < 0) var4 += 0x1E;
+        u32 var6;
+        if (var2 + var4 <= 15 && ((pack >> 10) & 0x1F) != (pack & 0x1F)) {
+            s32 var11 = (pack >> 10) & 0x1F;
+            if (var11 >= 15) var11 -= 15;
+            u16 var12 = (pack >> 10) & 0x1F;
+            var12 = var12 == 0x1D ? 0 : (u16)((var12 + 1) << 10);
+            put16(&nw2, (u16)((pack & 0x83FF) | var12));
+            var6 = rd16(q + 0x32 + 2 * var11);
+        } else {
+            var6 = 0xFFFFFFFF;
+        }
+        put16((u8 *)&nw3, (u16)var3);
+        put16((u8 *)&nw3 + 2, (u16)var5);
+        if (!__atomic_compare_exchange_n(p2, &old2, nw2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+        if (var6 != 0xFFFFFFFF) {
+            if (!__atomic_compare_exchange_n(p3, &old3, nw3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                LOGE("[spurs] LFQueue 0x%x: push3 changed while signalling", q);
+            return send_signal((u32)rd64(q + 0x70), var6);
+        }
+        u16 now = be16(G + q + 0x30);
+        if ((now & 0x1F) == ((now >> 10) & 0x1F) &&
+            __atomic_compare_exchange_n(p3, &old3, nw3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return CELL_OK;
+    }
+}
+
+H(_cellSpursLFQueueInitialize) {   // (tasksetOrSpurs, queue, buffer, size, depth, direction)
+    RET(lfq_init(ARG32(0), ARG32(1), ARG32(2), ARG32(3), ARG32(4), ARG32(5)));
+}
+H(cellSpursLFQueueAttachLv2EventQueue) { OK(); }   // a full queue is waited out by polling instead
+H(cellSpursLFQueueDetachLv2EventQueue) { OK(); }
+H(cellSpursLFQueueGetTasksetAddress) { if (ARG32(1)) wr32(ARG32(1), (u32)rd64(ARG32(0) + 0x70)); OK(); }
+H(_cellSpursLFQueuePushBody) {     // (queue, buffer, isBlocking)
+    u32 q = ARG32(0), src = ARG32(1);
+    if (rd32(q + 0x24) != 2) { LOGE("[spurs] LFQueue 0x%x: push on direction %u not supported", q, rd32(q + 0x24)); RET(TASK_ERR(E_INVAL)); return; }
+    s32 pos;
+    s32 rc = lfq_get_push_pointer(q, &pos, ARG32(2) != 0);
+    if (rc) { RET(rc); return; }
+    s32 depth = (s32)rd32(q + 0x14), size = (s32)rd32(q + 0x10);
+    u32 dst = ((u32)rd64(q + 0x18) & ~1u) + size * (pos >= depth ? pos - depth : pos);
+    memcpy(G + dst, G + src, size);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    RET(lfq_complete_push_pointer(q, pos));
 }
 
 void spurs_register(void) {
@@ -425,5 +558,7 @@ void spurs_register(void) {
     D(_cellSpursTaskAttributeInitialize); D(cellSpursTaskAttributeSetExitCodeContainer); D(cellSpursCreateTaskWithAttribute);
     D(cellSpursCreateTask); D(cellSpursTaskExitCodeInitialize); D(cellSpursTaskExitCodeGet); D(cellSpursTaskExitCodeTryGet);
     D(cellSpursSendSignal);
+    D(_cellSpursLFQueueInitialize); D(cellSpursLFQueueAttachLv2EventQueue); D(cellSpursLFQueueDetachLv2EventQueue);
+    D(cellSpursLFQueueGetTasksetAddress); D(_cellSpursLFQueuePushBody);
 #undef D
 }

@@ -51,9 +51,38 @@ static void crash_dump(void) {
         sp = next;
     }
     fprintf(stderr, "\n");
+    // ACVD_DUMP=addr[,addr...]: 64 bytes at each guest address; "*addr" dumps what the word at addr points to
+    const char *d = getenv("ACVD_DUMP");
+    while (d && *d) {
+        int deref = *d == '*';
+        char *end;
+        u32 a = (u32)strtoul(d + deref, &end, 16);
+        if (deref) a = rd32(a);
+        fprintf(stderr, "  dump 0x%08x:", a);
+        for (int i = 0; i < 64; i += 4) fprintf(stderr, "%s%08x", i % 16 ? " " : "\n    ", rd32(a + i));
+        fprintf(stderr, "\n");
+        d = *end == ',' ? end + 1 : end;
+        if (end == d + 0 && *d != ',' && *d) break;
+    }
+}
+static void watch_where(void) {   // ACVD_WATCH hit: who wrote it
+    PPUThread *t = cur;
+    if (!t) { fprintf(stderr, "  (not a guest PPU thread)\n"); return; }
+    PPUContext *c = &t->ctx;
+    fprintf(stderr, "  by %s: cia 0x%x lr 0x%llx r3 0x%llx r4 0x%llx, back-chain:", t->name, c->cia, (unsigned long long)c->lr,
+            (unsigned long long)c->r[3], (unsigned long long)c->r[4]);
+    u32 sp = (u32)c->r[1];
+    for (int i = 0; i < 10 && sp >= AREA_STACK_BASE && sp < AREA_STACK_BASE + AREA_STACK_SIZE; i++) {
+        u32 next = (u32)rd64(sp);
+        if (next <= sp) break;
+        fprintf(stderr, " 0x%x", (u32)rd64(next + 16));
+        sp = next;
+    }
+    fprintf(stderr, "\n");
 }
 extern void (*plat_crash_hook)(void);
-__attribute__((constructor)) static void crash_hook_init(void) { plat_crash_hook = crash_dump; }
+extern void (*plat_watch_hook)(void);
+__attribute__((constructor)) static void crash_hook_init(void) { plat_crash_hook = crash_dump; plat_watch_hook = watch_where; }
 u64 thread_id(PPUThread *t) { return t ? t->id : 0; }
 
 static void tinit_once(void) {

@@ -136,6 +136,7 @@ static void dma_list(SPUThread *t, int get) {
     }
 }
 
+static int spu_trace = -1;
 static void getllar(SPUThread *t) {
     u32 ea = t->mfc_eal & ~127u, lsa = t->mfc_lsa & 0x3FF80;
     plat_mutex_lock(&rsv_lock);
@@ -182,6 +183,14 @@ static void putllc(SPUThread *t) {
     }
     t->rsv_addr = 0;
     t->atomic_stat = ok ? 0 : 1;   // MFC_PUTLLC_SUCCESS / FAILURE
+    if (spu_trace) {
+        const u8 *o = t->rsv_data, *n = t->ctx.ls + lsa;
+        char buf[1024]; int k = 0;
+        for (int i = 0; i < 128 && k < 900; i++)
+            if (o[i] != n[i]) k += snprintf(buf + k, sizeof buf - k, " %02x:%02x>%02x", i, o[i], n[i]);
+        buf[k] = 0;
+        LOGE("[mfc]   %s putllc %s ea 0x%x lr 0x%x%s", t->name, ok ? "ok  " : "FAIL", ea, t->ctx.r[0].u32[3], k ? buf : " (no change)");
+    }
 }
 
 static void putlluc(SPUThread *t, int q) {
@@ -197,7 +206,6 @@ static void putlluc(SPUThread *t, int q) {
     if (!q) t->atomic_stat = 2;    // MFC_PUTLLUC_SUCCESS
 }
 
-static int spu_trace = -1;
 static void mfc_cmd(SPUThread *t, u32 cmd) {
     u32 ea = t->mfc_eal;
     if (spu_trace < 0) spu_trace = getenv("ACVD_SPU_TRACE") != NULL;

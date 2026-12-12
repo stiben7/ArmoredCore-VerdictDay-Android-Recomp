@@ -92,3 +92,22 @@
 - Current stop: the SPURS job queue (`_cellSpursCreateJobQueue*`, `cellSpursJobQueuePort*`) and
   `_cellSpursLFQueue*` are not implemented. RPCS3 has no HLE for the job queue (it runs Sony's
   firmware module), so its format has to come from the game's calls and the job binaries.
+
+### SPURS LFQueue and the task-kernel module ID
+
+- `_cellSpursLFQueueInitialize(tasksetOrSpurs, queue, buffer, size, depth, direction)` uses the CellSyncLFQueue
+  layout; the owner (taskset) goes into `m_eaSignal` (+0x70). The game's zlib stream queue is PPU2SPU, 16 x 32 bytes.
+  The PPU push side follows RPCS3's cellSync port; the SPU pop side is the game's own library code.
+- Every SPU-side SPURS library call first checks its context: LS 0x1E8 must hold the module ID "TK"
+  (SpursKernelContext.moduleId), the task's context-save address (LS 0x2798) must be non-zero, and the stack's LS
+  blocks must be set in the LS pattern at 0x27A0. Without "TK" each call fails with 0x80410909, and the zlib worker
+  ignores the error and completes a pop it never got, which makes the queue look full to the PPU.
+- `CellUserInfoUserList` is 16 user IDs (64 bytes) and `CellUserInfoUserStat` is 0x48 bytes. Clearing more
+  overwrote saved registers in the caller's stack frame.
+
+### Debugging aids
+
+- `ACVD_WATCH=<guest hex addr>` (Windows host build): logs every write to that word, with the host code offset,
+  the guest thread's back-chain and the value after the write.
+- `ACVD_DUMP=addr[,*addr]` prints 64 bytes per address in the crash report (`*` follows a pointer).
+- `ACVD_SPU_TRACE=1` logs every MFC command and, for putllc, the bytes changed and the SPU link register.
