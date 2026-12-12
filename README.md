@@ -11,14 +11,15 @@ system libraries, RSX GPU and lv2 kernel with native implementations.
 
 ## Status
 
-Early: tooling and analysis. The game does **not** run yet.
+Early: the main CPU code is recompiled and verified, but nothing boots yet. The game does
+**not** run.
 
 | Step | State |
 | --- | --- |
 | Decrypt EBOOT.BIN (retail disc SELF) to ELF | done (`tools/unself.py`) |
 | Map executable: segments, 31 PRX imports / 496 functions, 24 SPU programs | done (`tools/elfinfo.py`) |
-| Ghidra project (Cell PPU, PowerPC 64 BE + Altivec) | in progress |
-| PPU recompiler (p-code → C) | not started |
+| Ghidra project (Cell PPU, PowerPC 64 BE + Altivec) | done (cross-check only) |
+| PPU recompiler (PPC64 + VMX + Cell ops → C) | done: all 88k functions build for arm64; 722 tested functions match a reference interpreter |
 | SPU recompiler (SPURS jobs/tasks) | not started |
 | lv2 syscalls + HLE of PRX modules (cellFs, cellSpurs, cellAudio, cellSail, ...) | not started |
 | RSX (cellGcm command buffers) → Vulkan | not started |
@@ -30,7 +31,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the plan and
 
 ## Getting started (your own disc dump)
 
-Requirements: Python 3 with `pycryptodome`, Ghidra 12.x, JDK 21+.
+Requirements: Python 3.13+ with `pycryptodome`, Android NDK, optionally Ghidra 12.x and MSVC Build Tools (host tests).
 
 1. Mount your ISO (or use your extracted disc folder).
 2. Get the decryption key table: download RPCS3's `rpcs3/Crypto/key_vault.cpp` into `keys/`
@@ -40,7 +41,14 @@ Requirements: Python 3 with `pycryptodome`, Ghidra 12.x, JDK 21+.
    python tools/unself.py <disc>/PS3_GAME/USRDIR/EBOOT.BIN game/EBOOT.elf keys/key_vault.cpp
    python tools/elfinfo.py game/EBOOT.elf analysis/eboot_info.json
    ```
-4. Analyze: `bash analysis/import.sh game/EBOOT.elf` (takes a long time; ~27 MB of PPU code).
+4. Recompile the PPU code to C and build it for arm64 (Android NDK r27+):
+   ```
+   python recomp/ppu_gen.py game/EBOOT.elf gen
+   ./build.sh            # -> build/libppu.a
+   ```
+5. Optional: differential test on the PC (needs MSVC Build Tools for the host build):
+   `python tests/difftest.py game/EBOOT.elf 300 1`
+6. Optional: Ghidra cross-check, `bash analysis/import.sh game/EBOOT.elf` (slow).
 
 ## Legal
 

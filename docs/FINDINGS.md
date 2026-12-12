@@ -27,3 +27,21 @@
 - 24 embedded SPU ELFs (356 KB total). 18 have entry 0xC8 (SPURS job binaries, used through
   cellSpursJq); the others (entries 0x3070/0x3050/0x3090/0x10D0/0x248/0x2C40) are larger
   task/kernel-style images.
+
+## PPU recompiler notes (recomp/ppu_gen.py)
+
+- Functions are seeded from function descriptors (OPD pairs `(code, toc)` found anywhere in
+  data: 48k), `bl` targets and the entry point: 88,016 functions, ~7.0 M instructions emitted.
+- The linker uses **five TOC bases** (0x1D9CA50, 0x1DACA2C, 0x1DBCA0C, 0x1DCC8C8, 0x1DDC834);
+  cross-TOC calls go through stubs `std r2,40(r1); addis r2,r2,X; addi r2,r2,Y; b target`.
+- Switch tables (SDK GCC): `lwz rT,off(r2)` loads a table of s32 offsets relative to the table,
+  then `lwzx; extsw; add; mtctr; bctr`, bounded by `cmplwi` (sometimes on a copy of the index,
+  or only by an `rlwinm` mask). 814 tables resolved; ~250 remaining `bctr` sites fall back to
+  an indirect call and will report their address if hit. ~475 `bctr` are import stubs.
+- Cell-only `lvlx` (368 uses) is handled by the runtime; Ghidra's PPC spec can't decode it.
+- Code reached by backward jumps from a function's entry is emitted in address order, so the
+  C function starts with `goto L_<entry>` (bug found by the differential test).
+- Testing: Unicorn's PPC64 can't be used as a reference (MSR writes ignored, so no FP/VMX, and
+  stores are not committed in 32-bit 970 mode). tests/ppcref.py is an independent interpreter.
+  Result: 722 functions (541 random + 181 FP/VMX-heavy) match; the only difference seen is the
+  NaN sign on the x86 host (PPC and arm64 both produce 0x7FC00000).
