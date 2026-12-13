@@ -15,7 +15,7 @@ export INC
 mkdir -p build/host
 J=${J:-$(nproc)}
 # generated PPU code depends only on ppu.h; runtime and SPU code also on rt.h / spu_rt.h / spu.h
-ls gen/ppu_*.c gen/spu/*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/host/$(basename {} .c).o; dep=runtime/ppu.h; case {} in gen/ppu_*) ;; *) dep="runtime/rt.h runtime/spu_rt.h runtime/spu.h runtime/rsx.h runtime/rsx_shader.h runtime/gl_api.h";; esac; stale=0; [ -f "$o" ] || stale=1; [ {} -nt "$o" ] && stale=1; for d in $dep; do [ $d -nt "$o" ] && stale=1; done; if [ $stale = 1 ]; then eval "\"$CC\" $CFLAGS $INC -c {} -o $o" && echo "  $o"; fi'
+ls gen/ppu_*.c gen/spu/*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/host/$(basename {} .c).o; dep=runtime/ppu.h; case {} in gen/ppu_*) ;; *) dep="runtime/rt.h runtime/spu_rt.h runtime/spu.h runtime/rsx.h runtime/rsx_shader.h runtime/gl_api.h runtime/input.h";; esac; stale=0; [ -f "$o" ] || stale=1; [ {} -nt "$o" ] && stale=1; for d in $dep; do [ $d -nt "$o" ] && stale=1; done; if [ $stale = 1 ]; then eval "\"$CC\" $CFLAGS $INC -c {} -o $o" && echo "  $o"; fi'
 "$CC" --target=x86_64-pc-windows-msvc -fuse-ld=link -g -Wl,-stack:67108864 -Wl,-debug \
   -L "$VC/lib/x64" -L "$SDK/Lib/$SV/ucrt/x64" -L "$SDK/Lib/$SV/um/x64" -o build/acvd_host.exe build/host/*.o -luser32 -lgdi32 -lopengl32
 ls -la build/acvd_host.exe

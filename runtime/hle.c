@@ -1,6 +1,7 @@
 // HLE of the PS3 system libraries the game imports (sysPrxForUser, cellSysutil, cellGame, cellFs, pads, audio...).
 // Each imported function gets a fake code address; ppu_call() falls through to hle_call() for those.
 #include "rt.h"
+#include "input.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <time.h>
@@ -408,7 +409,12 @@ static void aio_submit(PPUContext *c, int write) {
 H(cellFsAioRead) { aio_submit(c, 0); }
 H(cellFsAioWrite) { aio_submit(c, 1); }
 
-// ------------------------------------------------------------------ sys_io (one pad connected, no input yet)
+// ------------------------------------------------------------------ sys_io: pad port 0 from host input (input.c)
+static u32 pad_setting[7];
+H(cellPadSetPortSetting) {
+    if (ARG32(0) < 7) pad_setting[ARG32(0)] = ARG32(1);
+    OK();
+}
 H(cellPadGetInfo2) {
     u32 p = ARG32(0);
     memset(G + p, 0, 4 * 3 + 4 * 7 * 4);
@@ -416,17 +422,39 @@ H(cellPadGetInfo2) {
     wr32(p + 4, 1);  // now_connect
     wr32(p + 8, 0);  // system_info
     wr32(p + 12, 1); // port_status[0] CONNECTED
+    wr32(p + 12 + 28, pad_setting[0]);   // port_setting[0]
     wr32(p + 12 + 28 * 2, 1);  // device_capability[0] PS3 conformity
+    wr32(p + 12 + 28 * 3, 0);  // device_type[0] standard
     OK();
 }
 H(cellPadGetData) {
-    u32 d = ARG32(1);
+    // CellPadData { s32 len; u16 button[64]; }: [2] digital 1, [3] digital 2, [4..7] right x/y, left x/y,
+    // [8..19] pressure (right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2)
+    u32 port = ARG32(0), d = ARG32(1);
     memset(G + d, 0, 4 + 64 * 2);
-    if (ARG32(0) == 0) {
-        wr32(d, 24);  // len
-        for (int i = 2; i < 8; i++) wr16(d + 4 + 2 * i, i < 4 ? 0 : 0x80);  // sticks centered
-        wr16(d + 4 + 2, 0x0003 << 4);
+    PadState s;
+    input_poll(port, &s);
+    if (!s.connected) RET(0x80121107);   // CELL_PAD_ERROR_NO_DEVICE
+    u32 set = port < 7 ? pad_setting[port] : 0;
+    u32 len = (set & 4) ? 24 : (set & 2) ? 20 : 8;
+    wr32(d, len);
+    wr16(d + 4 + 2 * 1, 0x70 | (len / 2));
+    wr16(d + 4 + 2 * 2, s.buttons & 0xFF);
+    wr16(d + 4 + 2 * 3, s.buttons >> 8);
+    wr16(d + 4 + 2 * 4, s.rx); wr16(d + 4 + 2 * 5, s.ry);
+    wr16(d + 4 + 2 * 6, s.lx); wr16(d + 4 + 2 * 7, s.ly);
+    static const u16 pbit[12] = {PAD_RIGHT, PAD_LEFT, PAD_UP, PAD_DOWN, PAD_TRIANGLE, PAD_CIRCLE, PAD_CROSS, PAD_SQUARE,
+                                 PAD_L1, PAD_R1, PAD_L2, PAD_R2};
+    for (int k = 0; k < 12; k++) {
+        u32 v = (s.buttons & pbit[k]) ? 255 : 0;
+        if (k == 10 && s.l2) v = s.l2;
+        if (k == 11 && s.r2) v = s.r2;
+        wr16(d + 4 + 2 * (8 + k), v);
     }
+    if (len == 24) for (int k = 20; k < 23; k++) wr16(d + 4 + 2 * k, 512);   // sensors at rest
+    if (len == 24) wr16(d + 4 + 2 * 23, 399);
+    static u16 last;
+    if (s.buttons != last) { LOGI("[pad] buttons 0x%04x", s.buttons); last = s.buttons; }
     OK();
 }
 H(cellKbGetInfo) { memset(G + ARG32(0), 0, 0x30); OK(); }
@@ -591,7 +619,7 @@ void hle_init(void) {
     D(cellFsOpen); D(cellFsRead); D(cellFsWrite); D(cellFsClose); D(cellFsLseek); D(cellFsStat); D(cellFsFstat);
     D(cellFsOpendir); D(cellFsReaddir); D(cellFsClosedir); D(cellFsMkdir); D(cellFsRmdir); D(cellFsUnlink); D(cellFsRename);
     D(cellFsFtruncate); D(cellFsGetFreeSize); D(cellFsSdataOpen); D(cellFsAioRead); D(cellFsAioWrite);
-    D(cellPadGetInfo2); D(cellPadGetData); D(cellKbGetInfo); D(cellMouseGetInfo); D(cellKbRead); D(cellMouseGetDataList);
+    D(cellPadGetInfo2); D(cellPadGetData); D(cellPadSetPortSetting); D(cellKbGetInfo); D(cellMouseGetInfo); D(cellKbRead); D(cellMouseGetDataList);
     D(cellAudioInit); D(cellAudioPortOpen); D(cellAudioGetPortConfig); D(cellAudioPortStart); D(cellAudioPortStop);
     D(cellAudioPortClose); D(cellAudioCreateNotifyEventQueue); D(cellAudioSetNotifyEventQueue); D(cellAudioRemoveNotifyEventQueue);
     D(cellAudioGetPortTimestamp); D(cellAudioGetPortBlockTag);

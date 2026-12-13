@@ -37,6 +37,7 @@ typedef struct Task {
     plat_thread th;
     int started, finished, signal;
     u32 exit_code;
+    u64 t_create;
 } Task;
 
 typedef struct Taskset {
@@ -66,7 +67,8 @@ static int task_syscall(SPUThread *s) {
     switch (num & 0xF) {
     case 0: {   // exit
         u32 code = ls_rd32(x, 0x2FD0);
-        LOGI("[spurs] task %u of taskset 0x%x exits, code 0x%x", t->id, t->taskset, code);
+        LOGI("[spurs] task %u of taskset 0x%x exits, code 0x%x (%.2f ms)", t->id, t->taskset, code,
+             (plat_usec() - t->t_create) / 1000.0);
         plat_mutex_lock(&lk);
         t->exit_code = code;
         t->finished = 1;
@@ -133,6 +135,7 @@ static s32 task_create(u32 taskset, u32 id_out, u32 elf, u32 context, const u8 *
     t->id = id;
     t->elf = elf;
     t->exit_container = exit_container;
+    t->t_create = plat_usec();
     memcpy(t->args, args16, 16);
     ts->task[id] = t;
     // CellSpursTaskset::task_info[id]
@@ -321,7 +324,11 @@ static s32 taskset_create(u32 spurs, u32 ts, u64 args, u32 size, u32 name) {
     t->next = tasksets;
     tasksets = t;
     plat_mutex_unlock(&lk);
-    LOGI("[spurs] taskset 0x%x \"%s\" created (args 0x%llx)", ts, name ? rdstr(name) : "", (unsigned long long)args);
+    static u64 last_create;
+    u64 now = plat_usec();
+    LOGI("[spurs] taskset 0x%x \"%s\" created (args 0x%llx, %.1f ms since the last one)", ts, name ? rdstr(name) : "",
+         (unsigned long long)args, last_create ? (now - last_create) / 1000.0 : 0.0);
+    last_create = now;
     return CELL_OK;
 }
 H(cellSpursCreateTasksetWithAttribute) {

@@ -140,3 +140,14 @@
 - Env: `ACVD_GFX=0` disables, `ACVD_DUMP_FRAMES=N` writes run/frames/*.bmp, `ACVD_DUMP_SHADERS=1` keeps GLSL.
 - First run: the autosave CAUTION screen and the install NOTICE render correctly (2D UI; 4 programs).
   The game then waits for the OK button: pad input is next.
+
+## Pad input and the HDD data install
+
+- `runtime/input.c`: port 0 from XInput + keyboard on Windows (arrows d-pad, WASD left stick, numpad 8/4/5/6
+  right stick, K cross, L circle, J square, I triangle, Q/E L1/R1, 1/3 L2/R2, Enter start, Backspace select,
+  Z/C L3/R3). `ACVD_PAD_SCRIPT="cross@20,start@31.5"` presses buttons (150 ms) at given seconds, for tests.
+- CellPadData: button[1] = 0x70 | len/2, [2]/[3] digital, [4..7] right x/y, left x/y, [8..19] pressures;
+  len 8 / 20 (press mode) / 24 (sensor mode) from cellPadSetPortSetting.
+- After the install NOTICE (cross = OK on this EU build) the game copies USRDIR/bind/dvdbnd_layer0.bdt
+  (5.5 GB) to /dev_hdd0/game/BLES01898. Each 512 KB chunk is one taskset + one SPU task (image 01, ~0.4 ms);
+  the loop is paced by the game at one chunk per 1-3 frames (~10 MB/s), so the one-time install takes minutes.
