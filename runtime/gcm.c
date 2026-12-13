@@ -34,6 +34,10 @@ static void do_flip(PPUContext *c, u32 id) {
         u32 d = GCM_DISPLAY + 16 * (id & 7);
         LOGW("[rsx] flip #%llu buffer %u (offset 0x%x %ux%u)", (unsigned long long)flips, id, rd32(d), rd32(d + 8), rd32(d + 12));
     }
+    // real hardware clears the 16 bytes of label 1 (the flip semaphore) on every flip; engines wait for it to be 0
+    // before reusing a display buffer (RPCS3 sys_rsx 0xFEC)
+    memset(G + GCM_LABELS + 0x10, 0, 16);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (flip_handler) hle_call_guest(c, flip_handler, 1, (u64)1);
 }
 
@@ -56,6 +60,14 @@ static void *rsx_thread(void *arg) {
         }
         if ((cmd & 0xFFFF0003) == 0x00020000) { wr32(GCM_CTRL + 4, csp ? call_stack[--csp] : get + 4); continue; }  // return
         u32 count = (cmd >> 18) & 0x7FF, method = cmd & 0xFFFC, ninc = (cmd & 0xE0030003) == 0x40000000;
+        static int trace = -1;
+        if (trace < 0) trace = getenv("ACVD_RSX_TRACE") != NULL;
+        if (trace && cmd) {
+            char buf[256]; int k = 0;
+            for (u32 i = 0; i < count && i < 8; i++) k += snprintf(buf + k, sizeof buf - k, " %08x", rd32(off_to_ea(get + 4 + 4 * i)));
+            buf[k] = 0;
+            LOGE("[rsx] @%08x %08x m %04x x%u%s:%s", get, cmd, method, count, ninc ? " ni" : "", buf);
+        }
         if (!cmd || (cmd & 0xBFFF0003) == 0) { wr32(GCM_CTRL + 4, get + 4); continue; }  // nop
         for (u32 i = 0; i < count; i++) {
             u32 m = ninc ? method : method + 4 * i, a = rd32(off_to_ea(get + 4 + 4 * i));
@@ -63,10 +75,16 @@ static void *rsx_thread(void *arg) {
             case 0x0050: wr32(GCM_CTRL + 8, a); break;            // SET_REFERENCE
             case 0x0064: sema_off = a; break;                       // SEMAPHORE_OFFSET
             case 0x0068: {                                          // SEMAPHORE_ACQUIRE
-                u64 t0 = plat_usec();
+                // the real RSX blocks here until the PPU or an SPU releases the label; never skip ahead
+                u64 t0 = plat_usec(), warned = 0;
                 while (rd32(GCM_LABELS + sema_off) != a && rsx_running) {
-                    if (plat_usec() - t0 > 2000000) { LOGW("[rsx] semaphore acquire 0x%x == 0x%x timed out", sema_off, a); break; }
-                    plat_yield();
+                    u64 dt = plat_usec() - t0;
+                    if (dt / 5000000 > warned) {
+                        warned = dt / 5000000;
+                        LOGW("[rsx] still waiting %llus for label 0x%x == 0x%x (is 0x%x)", (unsigned long long)(dt / 1000000), sema_off, a,
+                             rd32(GCM_LABELS + sema_off));
+                    }
+                    if (dt > 200) plat_usleep(50); else plat_yield();
                 }
                 break;
             }
@@ -180,29 +198,31 @@ H(cellGcmSetFlipHandler) { flip_handler = ARG32(0); }
 H(cellGcmSetVBlankHandler) { vblank_handler = ARG32(0); }
 H(cellGcmSetSecondVHandler) { secondv_handler = ARG32(0); }
 H(cellGcmSetGraphicsHandler) { graphics_handler = ARG32(0); }
-static int prepare_flip(PPUContext *c, u32 ctx, u32 id) {
-    u32 cur = rd32(ctx + 8);
-    if (cur + 8 >= rd32(ctx + 4)) {
-        u64 save3 = c->r[3], save4 = c->r[4];
-        c->r[3] = ctx; c->r[4] = 8;
-        gcm_callback(c);
-        c->r[3] = save3; c->r[4] = save4;
-        cur = rd32(ctx + 8);
+static int prepare_flip(PPUContext *c, u32 ctx, u32 id, int old_api) {
+    // libgcm: if the context is full, call the context's own callback (engines install their own for SPU-fed
+    // ring buffers), then emit GCM_FLIP_COMMAND. For the default context the write is flushed to PUT right away.
+    if (id > 7) return (int)0x802100FF;   // CELL_GCM_ERROR_FAILURE
+    if (!old_api && rd32(ctx + 8) + 8 >= rd32(ctx + 4)) {
+        u32 cb = rd32(ctx + 12);
+        s32 res = cb ? (s32)hle_call_guest(c, cb, 2, (u64)ctx, (u64)8) : 0;
+        if (res) { LOGE("[gcm] prepare flip: context callback failed 0x%x", res); return res; }
     }
+    u32 cur = rd32(ctx + 8);
     wr32(cur, (1u << 18) | 0xFEAC);
     wr32(cur + 4, id);
     wr32(ctx + 8, cur + 8);
+    if (!old_api && ctx == GCM_CTX) wr32(GCM_CTRL, rd32(GCM_CTRL) + 8);
     return (int)id;
 }
-H(cellGcmSetPrepareFlip) { RET(prepare_flip(c, ARG32(0), ARG32(1))); }
-H(_cellGcmSetFlipCommand) { prepare_flip(c, ARG32(0), ARG32(1)); OK(); }
+H(cellGcmSetPrepareFlip) { RET(prepare_flip(c, ARG32(0), ARG32(1), 0)); }
+H(_cellGcmSetFlipCommand) { prepare_flip(c, ARG32(0), ARG32(1), 1); OK(); }
 H(_cellGcmSetFlipCommandWithWaitLabel) {
     u32 ctx = ARG32(0), cur = rd32(ctx + 8);
     wr32(cur, (2u << 18) | 0x0064);
     wr32(cur + 4, ARG32(2) * 0x10);
     wr32(cur + 8, ARG32(3));
     wr32(ctx + 8, cur + 12);
-    prepare_flip(c, ctx, ARG32(1));
+    prepare_flip(c, ctx, ARG32(1), 1);
     OK();
 }
 H(cellGcmSetFlipImmediate) { do_flip(c, ARG32(0)); OK(); }

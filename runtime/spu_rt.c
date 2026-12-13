@@ -240,6 +240,7 @@ static void send_event(SPUThread *t, u32 v) {
     } else {
         rc = (u32)equeue_send(q, 0xFFFFFFFF53505501ull, (u64)(uintptr_t)t & 0xFFFFFFFF, ((u64)port << 32) | (v & 0xFFFFFF), t->out_mbox);
     }
+    if (spu_trace > 0) LOGE("[spu] %s: event port %u data 0x%06x mbox 0x%08x -> queue 0x%x rc 0x%x", t->name, port, v & 0xFFFFFF, t->out_mbox, q, rc);
     if (t->in_mbox_n < 4) t->in_mbox[t->in_mbox_n++] = rc;
 }
 

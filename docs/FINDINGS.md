@@ -111,3 +111,15 @@
   the guest thread's back-chain and the value after the write.
 - `ACVD_DUMP=addr[,*addr]` prints 64 bytes per address in the crash report (`*` follows a pointer).
 - `ACVD_SPU_TRACE=1` logs every MFC command and, for putllc, the bytes changed and the SPU link register.
+
+### RSX flip semaphore and SPU-filled command buffers
+
+- Label 1 (`label_addr + 0x10`) is the flip semaphore: real hardware clears its 16 bytes on every flip, and the
+  engine's FIFO waits for it to be 0 (`SEMAPHORE_ACQUIRE` 0x10 == 0) before reusing a display buffer.
+- Semaphore acquires must block. Timing out lets the RSX run into gaps the SPU has not filled yet.
+- Dantelion2's DLGfxSpuManager: the "Core_Graphics" SPU task writes command blocks into the command buffer and
+  sends the new end pointer as `data3` (its out-mailbox value) on SPU event port 4. The PPU sets
+  `current = end - 256` and goes on writing.
+- `cellGcmSetPrepareFlip` must call the context's own callback (`ctx->callback`, +0xC) when the context is full.
+  Calling the default callback moved the engine's write pointer into another segment, which caused
+  "insufficient nop hole".
