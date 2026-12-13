@@ -1,6 +1,7 @@
 // cellGcmSys HLE plus a "null RSX": a thread that consumes the command FIFO, follows jumps/calls,
 // performs semaphore releases/acquires and flips, but does not draw anything yet.
 #include "rt.h"
+#include "rsx.h"
 #include <stdlib.h>
 
 void hle_def(const char *name, HleFn fn);
@@ -20,6 +21,14 @@ static u32 flip_handler, vblank_handler, secondv_handler, graphics_handler;
 static volatile u64 last_flip_time, flips, vblanks;
 static int rsx_running;
 
+void rsx_method(u32 m, u32 a);
+void rsx_flip(u32 id);
+u32 gcm_io_ea(void) { return io_ea; }
+u32 gcm_display_info(u32 id, u32 *pitch, u32 *w, u32 *h) {
+    u32 d = GCM_DISPLAY + 16 * (id & 7);
+    *pitch = rd32(d + 4); *w = rd32(d + 8); *h = rd32(d + 12);
+    return rd32(d);
+}
 static u32 off_to_ea(u32 off) { return io_ea + off; }  // FIFO lives in mapped main memory
 static u32 ea_to_off(u32 ea) {
     if (ea >= io_ea && ea < io_ea + io_size) return ea - io_ea;
@@ -92,8 +101,8 @@ static void *rsx_thread(void *arg) {
             case 0x1D6C: sema4097 = a; break;
             case 0x1D70: wr32(GCM_LABELS + sema4097, (a & 0xFF00FF00) | ((a & 0xFF) << 16) | ((a >> 16) & 0xFF)); break;
             case 0x1D74: wr32(GCM_LABELS + sema4097, a); break;
-            case 0xFEAC: do_flip(c, a); break;                      // GCM_FLIP_COMMAND
-            default: break;
+            case 0xFEAC: rsx_flip(a); do_flip(c, a); break;         // GCM_FLIP_COMMAND
+            default: rsx_method(m, a); break;
             }
         }
         wr32(GCM_CTRL + 4, get + 4 + 4 * count);

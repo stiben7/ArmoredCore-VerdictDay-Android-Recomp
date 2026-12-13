@@ -123,3 +123,20 @@
 - `cellGcmSetPrepareFlip` must call the context's own callback (`ctx->callback`, +0xC) when the context is full.
   Calling the default callback moved the engine's write pointer into another segment, which caused
   "insufficient nop hole".
+
+## Renderer (first light)
+
+- `runtime/rsx.c` is the state tracker: the FIFO thread in gcm.c forwards every method that it does not handle
+  itself (jumps, calls, semaphores, flips) to `rsx_method`, which keeps the register file, the vertex program
+  store (0x1E9C/0x0B80) and constants (0x1EFC/0x1F00), and batches BEGIN_END + DRAW_ARRAYS/DRAW_INDEX_ARRAY
+  ranges into one `RsxDraw`.
+- `rsx_vp.c` / `rsx_fp.c` translate RSX vertex/fragment microcode to GLSL. FP words are halfword-swapped;
+  an instruction that reads a constant is followed by a 16-byte constant slot. IFE/LOOP/REP targets are
+  `offset >> 2` in slot units. VP constants live in a uniform block (Adreno only guarantees 256 vertex vec4s).
+- `gfx_gl.c` (GL 4.3 core / GLES 3.2): render targets keyed by surface offset; rows kept in RSX order
+  (row 0 = top), flipped on present, front-face winding inverted. Textures decoded on the CPU to RGBA8
+  (Morton de-swizzle, DXT1/3/5, remap applied), cached by address/format plus a sampled checksum.
+  Vertex attributes are converted to float4 on the CPU (big-endian source).
+- Env: `ACVD_GFX=0` disables, `ACVD_DUMP_FRAMES=N` writes run/frames/*.bmp, `ACVD_DUMP_SHADERS=1` keeps GLSL.
+- First run: the autosave CAUTION screen and the install NOTICE render correctly (2D UI; 4 programs).
+  The game then waits for the OK button: pad input is next.
