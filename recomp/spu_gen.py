@@ -87,22 +87,18 @@ class F:
 
 
 def R(n):
-    return "s->r[%d]" % n
+    return "r[%d]" % n
 
 
-def lanes(rt, n, view, expr, srcs=("a",), regs=None, cast=""):
-    """t.view[i] = expr for i < n, reading the listed registers as a, b, c."""
-    decl = ", ".join("%s = %s" % (nm, R(r)) for nm, r in zip(srcs, regs))
+def W(n):      # preferred slot
+    return "r[%d][3]" % n
+
+
+def scalar(rt, n, view, expr, srcs, regs, cast=""):
+    """t.view[i] = expr for i < n with the listed registers as v128 a, b, c (rare operations: no vector form written)."""
+    decl = ", ".join("%s = v_of(%s)" % (nm, R(r)) for nm, r in zip(srcs, regs))
     body = "%s(%s)" % (cast, expr) if cast else expr
-    return "{ v128 %s, t; for (int i = 0; i < %d; i++) t.%s[i] = %s; %s = t; }" % (decl, n, view, body, R(rt))
-
-
-def rr(f, n, view, expr, cast=""):
-    return lanes(f.rt, n, view, expr, ("a", "b"), (f.ra, f.rb), cast)
-
-
-def r1(f, n, view, expr, cast=""):
-    return lanes(f.rt, n, view, expr, ("a",), (f.ra,), cast)
+    return "{ v128 %s, t; for (int i = 0; i < %d; i++) t.%s[i] = %s; %s = q_of(t); }" % (decl, n, view, body, R(rt))
 
 
 def emit(name, f, a, labels, text_lo, text_hi):
@@ -114,7 +110,7 @@ def emit(name, f, a, labels, text_lo, text_hi):
         t &= 0x3FFFC
         if t in labels:
             return "goto L_%05x;" % t
-        return "{ s->pc = B + 0x%x; return; }" % t
+        return "{ pc = B + 0x%x; goto out; }" % t
 
     def jump_abs(t):  # absolute LS target (bra/brasl): goes through dispatch
         return "{ pc = 0x%x; goto dispatch; }" % (t & 0x3FFFC)
@@ -128,208 +124,235 @@ def emit(name, f, a, labels, text_lo, text_hi):
     m = {
         # ---- control
         "lnop": "", "nop": "", "sync": "", "dsync": "", "hbr": "", "hbra": "", "hbrr": "", "mtspr": "", "fscrwr": "",
-        "stop": "if (spu_stop(s, 0x%x, B + 0x%x)) return;" % (f.w & 0x3FFF, a + 4),
-        "stopd": "if (spu_stop(s, 0x3FFF, B + 0x%x)) return;" % (a + 4),
-        "mfspr": "%s = v_pref(0);" % R(rt),
-        "fscrrd": "memset(&%s, 0, 16);" % R(rt),
-        "rdch": "%s = v_pref(spu_rdch(s, %d));" % (R(rt), ra),
-        "rchcnt": "%s = v_pref(spu_rchcnt(s, %d));" % (R(rt), ra),
-        "wrch": "spu_wrch(s, %d, %s.u32[3]);" % (ra, R(rt)),
+        "stop": "{ SYNC; if (spu_stop(s, 0x%x, B + 0x%x)) return; RELOAD; }" % (f.w & 0x3FFF, a + 4),
+        "stopd": "{ SYNC; if (spu_stop(s, 0x3FFF, B + 0x%x)) return; RELOAD; }" % (a + 4),
+        "mfspr": "%s = q_pref(0);" % R(rt),
+        "fscrrd": "%s = q_w(0);" % R(rt),
+        "rdch": "%s = q_pref(spu_rdch(s, %d));" % (R(rt), ra),
+        "rchcnt": "%s = q_pref(spu_rchcnt(s, %d));" % (R(rt), ra),
+        "wrch": "spu_wrch(s, %d, %s[3]);" % (ra, R(rt)),
         "br": jump(a + f.si16 * 4),
         "bra": jump_abs(f.i16 << 2),
-        "brsl": "%s = v_pref(B + 0x%x); %s" % (R(rt), a + 4, jump(a + f.si16 * 4)),
-        "brasl": "%s = v_pref(B + 0x%x); %s" % (R(rt), a + 4, jump_abs(f.i16 << 2)),
-        "brz": "if (%s.u32[3] == 0) %s" % (R(rt), jump(a + f.si16 * 4)),
-        "brnz": "if (%s.u32[3] != 0) %s" % (R(rt), jump(a + f.si16 * 4)),
-        "brhz": "if (%s.u16[6] == 0) %s" % (R(rt), jump(a + f.si16 * 4)),
-        "brhnz": "if (%s.u16[6] != 0) %s" % (R(rt), jump(a + f.si16 * 4)),
-        "bi": ind("%s.u32[3]" % R(ra)),
-        "bisled": ind("%s.u32[3]" % R(ra)),
+        "brsl": "%s = q_pref(B + 0x%x); %s" % (R(rt), a + 4, jump(a + f.si16 * 4)),
+        "brasl": "%s = q_pref(B + 0x%x); %s" % (R(rt), a + 4, jump_abs(f.i16 << 2)),
+        "brz": "if (%s[3] == 0) %s" % (R(rt), jump(a + f.si16 * 4)),
+        "brnz": "if (%s[3] != 0) %s" % (R(rt), jump(a + f.si16 * 4)),
+        "brhz": "if ((u16)%s[3] == 0) %s" % (R(rt), jump(a + f.si16 * 4)),
+        "brhnz": "if ((u16)%s[3] != 0) %s" % (R(rt), jump(a + f.si16 * 4)),
+        "bi": ind("%s[3]" % R(ra)),
+        "bisled": ind("%s[3]" % R(ra)),
         "iret": ind("s->srr0"),
-        "bisl": "{ u32 t_ = %s.u32[3]; %s = v_pref(B + 0x%x); %s }" % (R(ra), R(rt), a + 4, ind("t_")),
-        "biz": "if (%s.u32[3] == 0) %s" % (R(rt), ind("%s.u32[3]" % R(ra))),
-        "binz": "if (%s.u32[3] != 0) %s" % (R(rt), ind("%s.u32[3]" % R(ra))),
-        "bihz": "if (%s.u16[6] == 0) %s" % (R(rt), ind("%s.u32[3]" % R(ra))),
-        "bihnz": "if (%s.u16[6] != 0) %s" % (R(rt), ind("%s.u32[3]" % R(ra))),
-        "heq": "if (%s.u32[3] == %s.u32[3]) spu_halt(s, B + 0x%x);" % (R(ra), R(rb), a),
-        "hgt": "if (%s.s32[3] > %s.s32[3]) spu_halt(s, B + 0x%x);" % (R(ra), R(rb), a),
-        "hlgt": "if (%s.u32[3] > %s.u32[3]) spu_halt(s, B + 0x%x);" % (R(ra), R(rb), a),
-        "heqi": "if (%s.s32[3] == %d) spu_halt(s, B + 0x%x);" % (R(ra), si10, a),
-        "hgti": "if (%s.s32[3] > %d) spu_halt(s, B + 0x%x);" % (R(ra), si10, a),
-        "hlgti": "if (%s.u32[3] > 0x%xu) spu_halt(s, B + 0x%x);" % (R(ra), u10, a),
+        "bisl": "{ u32 t_ = %s[3]; %s = q_pref(B + 0x%x); %s }" % (R(ra), R(rt), a + 4, ind("t_")),
+        "biz": "if (%s[3] == 0) %s" % (R(rt), ind("%s[3]" % R(ra))),
+        "binz": "if (%s[3] != 0) %s" % (R(rt), ind("%s[3]" % R(ra))),
+        "bihz": "if ((u16)%s[3] == 0) %s" % (R(rt), ind("%s[3]" % R(ra))),
+        "bihnz": "if ((u16)%s[3] != 0) %s" % (R(rt), ind("%s[3]" % R(ra))),
+        "heq": "if (%s[3] == %s[3]) { SYNC; spu_halt(s, B + 0x%x); }" % (R(ra), R(rb), a),
+        "hgt": "if ((s32)%s[3] > (s32)%s[3]) { SYNC; spu_halt(s, B + 0x%x); }" % (R(ra), R(rb), a),
+        "hlgt": "if (%s[3] > %s[3]) { SYNC; spu_halt(s, B + 0x%x); }" % (R(ra), R(rb), a),
+        "heqi": "if ((s32)%s[3] == %d) { SYNC; spu_halt(s, B + 0x%x); }" % (R(ra), si10, a),
+        "hgti": "if ((s32)%s[3] > %d) { SYNC; spu_halt(s, B + 0x%x); }" % (R(ra), si10, a),
+        "hlgti": "if (%s[3] > 0x%xu) { SYNC; spu_halt(s, B + 0x%x); }" % (R(ra), u10, a),
         # ---- memory
-        "lqd": "%s = ls_rdq(s, %s.u32[3] + %d);" % (R(rt), R(ra), si10 * 16),
-        "lqx": "%s = ls_rdq(s, %s.u32[3] + %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "lqa": "%s = ls_rdq(s, 0x%x);" % (R(rt), (f.i16 << 2) & 0x3FFF0),
-        "lqr": "%s = ls_rdq(s, B + 0x%x);" % (R(rt), (a + f.si16 * 4) & 0x3FFF0),
-        "stqd": "ls_wrq(s, %s.u32[3] + %d, %s);" % (R(ra), si10 * 16, R(rt)),
-        "stqx": "ls_wrq(s, %s.u32[3] + %s.u32[3], %s);" % (R(ra), R(rb), R(rt)),
-        "stqa": "ls_wrq(s, 0x%x, %s);" % ((f.i16 << 2) & 0x3FFF0, R(rt)),
-        "stqr": "ls_wrq(s, B + 0x%x, %s);" % ((a + f.si16 * 4) & 0x3FFF0, R(rt)),
-        "cbd": "%s = spu_gen_ctrl(1, %s.u32[3] + %d);" % (R(rt), R(ra), i7),
-        "chd": "%s = spu_gen_ctrl(2, %s.u32[3] + %d);" % (R(rt), R(ra), i7),
-        "cwd": "%s = spu_gen_ctrl(4, %s.u32[3] + %d);" % (R(rt), R(ra), i7),
-        "cdd": "%s = spu_gen_ctrl(8, %s.u32[3] + %d);" % (R(rt), R(ra), i7),
-        "cbx": "%s = spu_gen_ctrl(1, %s.u32[3] + %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "chx": "%s = spu_gen_ctrl(2, %s.u32[3] + %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "cwx": "%s = spu_gen_ctrl(4, %s.u32[3] + %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "cdx": "%s = spu_gen_ctrl(8, %s.u32[3] + %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        # ---- constants
-        "il": "%s = v_splat32(0x%xu);" % (R(rt), f.si16 & 0xFFFFFFFF),
-        "ilhu": "%s = v_splat32(0x%xu);" % (R(rt), f.i16 << 16),
-        "ilh": "%s = v_splat32(0x%xu);" % (R(rt), f.i16 | (f.i16 << 16)),
-        "ila": "%s = v_splat32(0x%xu);" % (R(rt), f.i18),
-        "iohl": "for (int i = 0; i < 4; i++) %s.u32[i] |= 0x%xu;" % (R(rt), f.i16),
-        "fsmbi": "{ v128 t; for (int i = 0; i < 16; i++) t.u8[i] = (0x%x >> i) & 1 ? 0xFF : 0; %s = t; }" % (f.i16, R(rt)),
-        # ---- integer, words
-        "a": rr(f, 4, "u32", "a.u32[i] + b.u32[i]"),
-        "sf": rr(f, 4, "u32", "b.u32[i] - a.u32[i]"),
-        "ah": rr(f, 8, "u16", "a.u16[i] + b.u16[i]", "(u16)"),
-        "sfh": rr(f, 8, "u16", "b.u16[i] - a.u16[i]", "(u16)"),
-        "ai": r1(f, 4, "u32", "a.u32[i] + 0x%xu" % u10),
-        "ahi": r1(f, 8, "u16", "a.u16[i] + 0x%x" % h10, "(u16)"),
-        "sfi": r1(f, 4, "u32", "0x%xu - a.u32[i]" % u10),
-        "sfhi": r1(f, 8, "u16", "0x%x - a.u16[i]" % h10, "(u16)"),
-        "cg": rr(f, 4, "u32", "(u32)(((u64)a.u32[i] + b.u32[i]) >> 32)"),
-        "bg": rr(f, 4, "u32", "a.u32[i] <= b.u32[i] ? 1u : 0u"),
-        "addx": lanes(rt, 4, "u32", "a.u32[i] + b.u32[i] + (c.u32[i] & 1)", ("a", "b", "c"), (ra, rb, rt)),
-        "sfx": lanes(rt, 4, "u32", "b.u32[i] - a.u32[i] - (1 - (c.u32[i] & 1))", ("a", "b", "c"), (ra, rb, rt)),
-        "cgx": lanes(rt, 4, "u32", "(u32)(((u64)a.u32[i] + b.u32[i] + (c.u32[i] & 1)) >> 32)", ("a", "b", "c"), (ra, rb, rt)),
-        "bgx": lanes(rt, 4, "u32", "((s64)b.u32[i] - (s64)a.u32[i] - (s64)(1 - (c.u32[i] & 1))) >= 0 ? 1u : 0u", ("a", "b", "c"), (ra, rb, rt)),
-        "and": rr(f, 2, "u64", "a.u64[i] & b.u64[i]"),
-        "or": rr(f, 2, "u64", "a.u64[i] | b.u64[i]"),
-        "xor": rr(f, 2, "u64", "a.u64[i] ^ b.u64[i]"),
-        "nand": rr(f, 2, "u64", "~(a.u64[i] & b.u64[i])"),
-        "nor": rr(f, 2, "u64", "~(a.u64[i] | b.u64[i])"),
-        "andc": rr(f, 2, "u64", "a.u64[i] & ~b.u64[i]"),
-        "orc": rr(f, 2, "u64", "a.u64[i] | ~b.u64[i]"),
-        "eqv": rr(f, 2, "u64", "~(a.u64[i] ^ b.u64[i])"),
-        "andi": r1(f, 4, "u32", "a.u32[i] & 0x%xu" % u10),
-        "ori": r1(f, 4, "u32", "a.u32[i] | 0x%xu" % u10),
-        "xori": r1(f, 4, "u32", "a.u32[i] ^ 0x%xu" % u10),
-        "andhi": r1(f, 8, "u16", "a.u16[i] & 0x%x" % h10, "(u16)"),
-        "orhi": r1(f, 8, "u16", "a.u16[i] | 0x%x" % h10, "(u16)"),
-        "xorhi": r1(f, 8, "u16", "a.u16[i] ^ 0x%x" % h10, "(u16)"),
-        "andbi": r1(f, 16, "u8", "a.u8[i] & 0x%x" % b10, "(u8)"),
-        "orbi": r1(f, 16, "u8", "a.u8[i] | 0x%x" % b10, "(u8)"),
-        "xorbi": r1(f, 16, "u8", "a.u8[i] ^ 0x%x" % b10, "(u8)"),
-        "selb": "{ v128 a = %s, b = %s, c = %s, t; for (int i = 0; i < 2; i++) t.u64[i] = (a.u64[i] & ~c.u64[i]) | (b.u64[i] & c.u64[i]); %s = t; }" % (R(ra), R(rb), R(f.rc), R(f.rt4)),
-        "shufb": "%s = spu_shufb(%s, %s, %s);" % (R(f.rt4), R(ra), R(rb), R(f.rc)),
-        # ---- compares
-        "ceq": rr(f, 4, "u32", "a.u32[i] == b.u32[i] ? ~0u : 0u"),
-        "ceqh": rr(f, 8, "u16", "a.u16[i] == b.u16[i] ? 0xFFFF : 0", "(u16)"),
-        "ceqb": rr(f, 16, "u8", "a.u8[i] == b.u8[i] ? 0xFF : 0", "(u8)"),
-        "cgt": rr(f, 4, "u32", "a.s32[i] > b.s32[i] ? ~0u : 0u"),
-        "cgth": rr(f, 8, "u16", "a.s16[i] > b.s16[i] ? 0xFFFF : 0", "(u16)"),
-        "cgtb": rr(f, 16, "u8", "a.s8[i] > b.s8[i] ? 0xFF : 0", "(u8)"),
-        "clgt": rr(f, 4, "u32", "a.u32[i] > b.u32[i] ? ~0u : 0u"),
-        "clgth": rr(f, 8, "u16", "a.u16[i] > b.u16[i] ? 0xFFFF : 0", "(u16)"),
-        "clgtb": rr(f, 16, "u8", "a.u8[i] > b.u8[i] ? 0xFF : 0", "(u8)"),
-        "ceqi": r1(f, 4, "u32", "a.s32[i] == %d ? ~0u : 0u" % si10),
-        "ceqhi": r1(f, 8, "u16", "a.s16[i] == %d ? 0xFFFF : 0" % sext(h10, 16), "(u16)"),
-        "ceqbi": r1(f, 16, "u8", "a.u8[i] == 0x%x ? 0xFF : 0" % b10, "(u8)"),
-        "cgti": r1(f, 4, "u32", "a.s32[i] > %d ? ~0u : 0u" % si10),
-        "cgthi": r1(f, 8, "u16", "a.s16[i] > %d ? 0xFFFF : 0" % sext(h10, 16), "(u16)"),
-        "cgtbi": r1(f, 16, "u8", "a.s8[i] > %d ? 0xFF : 0" % sext(b10, 8), "(u8)"),
-        "clgti": r1(f, 4, "u32", "a.u32[i] > 0x%xu ? ~0u : 0u" % u10),
-        "clgthi": r1(f, 8, "u16", "a.u16[i] > 0x%x ? 0xFFFF : 0" % h10, "(u16)"),
-        "clgtbi": r1(f, 16, "u8", "a.u8[i] > 0x%x ? 0xFF : 0" % b10, "(u8)"),
-        # ---- shifts and rotates (count from the same lane of rb, or the immediate)
-        "rot": rr(f, 4, "u32", "(a.u32[i] << (b.u32[i] & 31)) | (a.u32[i] >> ((32 - (b.u32[i] & 31)) & 31))"),
-        "rotm": rr(f, 4, "u32", "(u32)((u64)a.u32[i] >> ((0 - b.u32[i]) & 63))"),
-        "rotma": rr(f, 4, "s32", "(s32)((s64)a.s32[i] >> ((0 - b.u32[i]) & 63))"),
-        "shl": rr(f, 4, "u32", "(u32)((u64)a.u32[i] << (b.u32[i] & 63))"),
-        "roth": rr(f, 8, "u16", "(a.u16[i] << (b.u16[i] & 15)) | (a.u16[i] >> ((16 - (b.u16[i] & 15)) & 15))", "(u16)"),
-        "rothm": rr(f, 8, "u16", "(u32)a.u16[i] >> ((0 - b.u16[i]) & 31)", "(u16)"),
-        "rotmah": rr(f, 8, "s16", "(s32)a.s16[i] >> ((0 - b.u16[i]) & 31)", "(s16)"),
-        "shlh": rr(f, 8, "u16", "(u32)a.u16[i] << (b.u16[i] & 31)", "(u16)"),
-        "roti": r1(f, 4, "u32", "(a.u32[i] << %d) | (a.u32[i] >> %d)" % (i7 & 31, (32 - (i7 & 31)) & 31) if i7 & 31 else "a.u32[i]"),
-        "rotmi": r1(f, 4, "u32", "(u32)((u64)a.u32[i] >> %d)" % ((-i7) & 63)),
-        "rotmai": r1(f, 4, "s32", "(s32)((s64)a.s32[i] >> %d)" % ((-i7) & 63)),
-        "shli": r1(f, 4, "u32", "(u32)((u64)a.u32[i] << %d)" % (i7 & 63)),
-        "rothi": r1(f, 8, "u16", "(a.u16[i] << %d) | (a.u16[i] >> %d)" % (i7 & 15, (16 - (i7 & 15)) & 15) if i7 & 15 else "a.u16[i]", "(u16)"),
-        "rothmi": r1(f, 8, "u16", "(u32)a.u16[i] >> %d" % ((-i7) & 31), "(u16)"),
-        "rotmahi": r1(f, 8, "s16", "(s32)a.s16[i] >> %d" % ((-i7) & 31), "(s16)"),
-        "shlhi": r1(f, 8, "u16", "(u32)a.u16[i] << %d" % (i7 & 31), "(u16)"),
-        "rotqby": "%s = spu_rotqby(%s, %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "rotqbybi": "%s = spu_rotqby(%s, %s.u32[3] >> 3);" % (R(rt), R(ra), R(rb)),
-        "rotqbyi": "%s = spu_rotqby(%s, %d);" % (R(rt), R(ra), i7 & 15),
-        "rotqmby": "%s = spu_rotqmby(%s, (0 - %s.u32[3]) & 31);" % (R(rt), R(ra), R(rb)),
-        "rotqmbybi": "%s = spu_rotqmby(%s, (0 - (%s.u32[3] >> 3)) & 31);" % (R(rt), R(ra), R(rb)),
-        "rotqmbyi": "%s = spu_rotqmby(%s, %d);" % (R(rt), R(ra), (-i7) & 31),
-        "shlqby": "%s = spu_shlqby(%s, %s.u32[3] & 31);" % (R(rt), R(ra), R(rb)),
-        "shlqbybi": "%s = spu_shlqby(%s, (%s.u32[3] >> 3) & 31);" % (R(rt), R(ra), R(rb)),
-        "shlqbyi": "%s = spu_shlqby(%s, %d);" % (R(rt), R(ra), i7 & 31),
-        "rotqbi": "%s = spu_rotqbi(%s, %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "rotqbii": "%s = spu_rotqbi(%s, %d);" % (R(rt), R(ra), i7 & 7),
-        "rotqmbi": "%s = spu_rotqmbi(%s, 0 - %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "rotqmbii": "%s = spu_rotqmbi(%s, %d);" % (R(rt), R(ra), (-i7) & 7),
-        "shlqbi": "%s = spu_shlqbi(%s, %s.u32[3]);" % (R(rt), R(ra), R(rb)),
-        "shlqbii": "%s = spu_shlqbi(%s, %d);" % (R(rt), R(ra), i7 & 7),
-        # ---- misc integer
-        "clz": r1(f, 4, "u32", "a.u32[i] ? (u32)__builtin_clz(a.u32[i]) : 32u"),
-        "cntb": r1(f, 16, "u8", "__builtin_popcount(a.u8[i])", "(u8)"),
-        "absdb": rr(f, 16, "u8", "a.u8[i] > b.u8[i] ? a.u8[i] - b.u8[i] : b.u8[i] - a.u8[i]", "(u8)"),
-        "avgb": rr(f, 16, "u8", "(a.u8[i] + b.u8[i] + 1) >> 1", "(u8)"),
-        "sumb": "{ v128 a = %s, b = %s, t; for (int i = 0; i < 4; i++) { t.u16[2*i+1] = b.u8[4*i] + b.u8[4*i+1] + b.u8[4*i+2] + b.u8[4*i+3]; t.u16[2*i] = a.u8[4*i] + a.u8[4*i+1] + a.u8[4*i+2] + a.u8[4*i+3]; } %s = t; }" % (R(ra), R(rb), R(rt)),
-        "xswd": r1(f, 2, "s64", "(s64)a.s32[2*i]"),
-        "xshw": r1(f, 4, "s32", "(s32)a.s16[2*i]"),
-        "xsbh": r1(f, 8, "s16", "(s16)a.s8[2*i]"),
-        "gb": "{ v128 a = %s; u32 x = 0; for (int i = 0; i < 4; i++) x |= (a.u32[i] & 1) << i; %s = v_pref(x); }" % (R(ra), R(rt)),
-        "gbh": "{ v128 a = %s; u32 x = 0; for (int i = 0; i < 8; i++) x |= (a.u16[i] & 1u) << i; %s = v_pref(x); }" % (R(ra), R(rt)),
-        "gbb": "{ v128 a = %s; u32 x = 0; for (int i = 0; i < 16; i++) x |= (a.u8[i] & 1u) << i; %s = v_pref(x); }" % (R(ra), R(rt)),
-        "fsm": "{ u32 x = %s.u32[3]; v128 t; for (int i = 0; i < 4; i++) t.u32[i] = (x >> i) & 1 ? ~0u : 0u; %s = t; }" % (R(ra), R(rt)),
-        "fsmh": "{ u32 x = %s.u32[3]; v128 t; for (int i = 0; i < 8; i++) t.u16[i] = (x >> i) & 1 ? 0xFFFF : 0; %s = t; }" % (R(ra), R(rt)),
-        "fsmb": "{ u32 x = %s.u16[6]; v128 t; for (int i = 0; i < 16; i++) t.u8[i] = (x >> i) & 1 ? 0xFF : 0; %s = t; }" % (R(ra), R(rt)),
-        "orx": "{ v128 a = %s; %s = v_pref(a.u32[0] | a.u32[1] | a.u32[2] | a.u32[3]); }" % (R(ra), R(rt)),
-        # ---- multiplies (16 x 16 on halfwords of each word: low = u16[2i], high = u16[2i+1])
-        "mpy": rr(f, 4, "s32", "(s32)a.s16[2*i] * b.s16[2*i]"),
-        "mpyu": rr(f, 4, "u32", "(u32)a.u16[2*i] * b.u16[2*i]"),
-        "mpyh": rr(f, 4, "u32", "((u32)a.u16[2*i+1] * b.u16[2*i]) << 16"),
-        "mpys": rr(f, 4, "s32", "((s32)a.s16[2*i] * b.s16[2*i]) >> 16"),
-        "mpyhh": rr(f, 4, "s32", "(s32)a.s16[2*i+1] * b.s16[2*i+1]"),
-        "mpyhhu": rr(f, 4, "u32", "(u32)a.u16[2*i+1] * b.u16[2*i+1]"),
-        "mpyhha": lanes(rt, 4, "s32", "c.s32[i] + (s32)a.s16[2*i+1] * b.s16[2*i+1]", ("a", "b", "c"), (ra, rb, rt)),
-        "mpyhhau": lanes(rt, 4, "u32", "c.u32[i] + (u32)a.u16[2*i+1] * b.u16[2*i+1]", ("a", "b", "c"), (ra, rb, rt)),
-        "mpyi": r1(f, 4, "s32", "(s32)a.s16[2*i] * %d" % sext(h10, 16)),
-        "mpyui": r1(f, 4, "u32", "(u32)a.u16[2*i] * 0x%xu" % h10),
-        "mpya": lanes(f.rt4, 4, "s32", "(s32)a.s16[2*i] * b.s16[2*i] + c.s32[i]", ("a", "b", "c"), (ra, rb, f.rc)),
-        # ---- single precision
-        "fa": rr(f, 4, "f32", "a.f32[i] + b.f32[i]"),
-        "fs": rr(f, 4, "f32", "a.f32[i] - b.f32[i]"),
-        "fm": rr(f, 4, "f32", "a.f32[i] * b.f32[i]"),
-        "fma": lanes(f.rt4, 4, "f32", "a.f32[i] * b.f32[i] + c.f32[i]", ("a", "b", "c"), (ra, rb, f.rc)),
-        "fms": lanes(f.rt4, 4, "f32", "a.f32[i] * b.f32[i] - c.f32[i]", ("a", "b", "c"), (ra, rb, f.rc)),
-        "fnms": lanes(f.rt4, 4, "f32", "c.f32[i] - a.f32[i] * b.f32[i]", ("a", "b", "c"), (ra, rb, f.rc)),
-        "fceq": rr(f, 4, "u32", "a.f32[i] == b.f32[i] ? ~0u : 0u"),
-        "fcgt": rr(f, 4, "u32", "a.f32[i] > b.f32[i] ? ~0u : 0u"),
-        "fcmeq": rr(f, 4, "u32", "fabsf(a.f32[i]) == fabsf(b.f32[i]) ? ~0u : 0u"),
-        "fcmgt": rr(f, 4, "u32", "fabsf(a.f32[i]) > fabsf(b.f32[i]) ? ~0u : 0u"),
-        # estimates are computed exactly; fi then passes the estimate through
-        "frest": r1(f, 4, "f32", "1.0f / a.f32[i]"),
-        "frsqest": r1(f, 4, "f32", "1.0f / sqrtf(fabsf(a.f32[i]))"),
-        "fi": "%s = %s;" % (R(rt), R(rb)),
-        "cflts": r1(f, 4, "s32", "spu_f2s((double)a.f32[i] * %r)" % (2.0 ** (173 - f.i8))),
-        "cfltu": r1(f, 4, "u32", "spu_f2u((double)a.f32[i] * %r)" % (2.0 ** (173 - f.i8))),
-        "csflt": r1(f, 4, "f32", "(float)((double)a.s32[i] * %r)" % (2.0 ** (f.i8 - 155))),
-        "cuflt": r1(f, 4, "f32", "(float)((double)a.u32[i] * %r)" % (2.0 ** (f.i8 - 155))),
-        "fesd": "{ v128 a = %s, t; t.f64[1] = a.f32[3]; t.f64[0] = a.f32[1]; %s = t; }" % (R(ra), R(rt)),
-        "frds": "{ v128 a = %s, t; memset(&t, 0, 16); t.f32[3] = (float)a.f64[1]; t.f32[1] = (float)a.f64[0]; %s = t; }" % (R(ra), R(rt)),
-        # ---- double precision
-        "dfa": rr(f, 2, "f64", "a.f64[i] + b.f64[i]"),
-        "dfs": rr(f, 2, "f64", "a.f64[i] - b.f64[i]"),
-        "dfm": rr(f, 2, "f64", "a.f64[i] * b.f64[i]"),
-        "dfma": lanes(rt, 2, "f64", "a.f64[i] * b.f64[i] + c.f64[i]", ("a", "b", "c"), (ra, rb, rt)),
-        "dfms": lanes(rt, 2, "f64", "a.f64[i] * b.f64[i] - c.f64[i]", ("a", "b", "c"), (ra, rb, rt)),
-        "dfnms": lanes(rt, 2, "f64", "c.f64[i] - a.f64[i] * b.f64[i]", ("a", "b", "c"), (ra, rb, rt)),
-        "dfnma": lanes(rt, 2, "f64", "-(a.f64[i] * b.f64[i] + c.f64[i])", ("a", "b", "c"), (ra, rb, rt)),
-        "dfceq": rr(f, 2, "u64", "a.f64[i] == b.f64[i] ? ~0ull : 0ull"),
-        "dfcgt": rr(f, 2, "u64", "a.f64[i] > b.f64[i] ? ~0ull : 0ull"),
-        "dfcmeq": rr(f, 2, "u64", "fabs(a.f64[i]) == fabs(b.f64[i]) ? ~0ull : 0ull"),
-        "dfcmgt": rr(f, 2, "u64", "fabs(a.f64[i]) > fabs(b.f64[i]) ? ~0ull : 0ull"),
+        "lqd": "%s = q_ld(ls, %s + %d);" % (R(rt), W(ra), si10 * 16),
+        "lqx": "%s = q_ld(ls, %s + %s);" % (R(rt), W(ra), W(rb)),
+        "lqa": "%s = q_ld(ls, 0x%x);" % (R(rt), (f.i16 << 2) & 0x3FFF0),
+        "lqr": "%s = q_ld(ls, B + 0x%x);" % (R(rt), (a + f.si16 * 4) & 0x3FFF0),
+        "stqd": "q_st(ls, %s + %d, %s);" % (W(ra), si10 * 16, R(rt)),
+        "stqx": "q_st(ls, %s + %s, %s);" % (W(ra), W(rb), R(rt)),
+        "stqa": "q_st(ls, 0x%x, %s);" % ((f.i16 << 2) & 0x3FFF0, R(rt)),
+        "stqr": "q_st(ls, B + 0x%x, %s);" % ((a + f.si16 * 4) & 0x3FFF0, R(rt)),
     }
+    for size, c in ((1, "b"), (2, "h"), (4, "w"), (8, "d")):
+        m["c%sd" % c] = "%s = q_gen_ctrl(%d, %s + %d);" % (R(rt), size, W(ra), i7)
+        m["c%sx" % c] = "%s = q_gen_ctrl(%d, %s + %s);" % (R(rt), size, W(ra), W(rb))
+    A, Bq, C, T = R(ra), R(rb), R(f.rc), R(rt)
+    hs = sext(h10, 16)
+    bs = sext(b10, 8)
+
+    def q(expr, dst=rt):
+        return "%s = (vq)(%s);" % (R(dst), expr)
+
+    def v(t, reg):
+        return "(%s)%s" % (t, reg)
+
+    def imm_sh(view, op, n, width, arith=False):
+        """immediate shift; counts at or over the lane width give 0 (or the sign)"""
+        if n >= width:
+            if not arith:
+                return "%s = q_w(0);" % T
+            n = width - 1
+        return q("(%s)%s %s %d" % (view, A, op, n))
+
+    def bytes_imm(idx):   # idx[i]: source byte or None for 0
+        if idx == list(range(16)):
+            return "%s = %s;" % (T, A)
+        return q("__builtin_shufflevector((vu8)%s, (vu8)q_w(0), %s)" % (A, ", ".join(str(16 if x is None else x) for x in idx)))
+
+    F32 = "vf32"
+    sc = "%sf" % float.hex(2.0 ** (173 - f.i8)) if name in ("cflts", "cfltu") else "%sf" % float.hex(2.0 ** (f.i8 - 155)) if name in ("csflt", "cuflt") else ""
+    if name == "fsmbi":
+        mask = [(f.i16 >> i) & 1 for i in range(16)]
+        lo64, hi64 = (sum(0xFF << (8 * i) for i in range(8) if mask[i + o]) for o in (0, 8))
+        return "%s = (vq)(vu64){0x%xull, 0x%xull};" % (T, lo64, hi64)
+    rl = i7 & 31
+    n = (-i7) & 31
+    m.update({
+        # ---- constants
+        "il": "%s = q_w(0x%xu);" % (T, f.si16 & 0xFFFFFFFF),
+        "ilhu": "%s = q_w(0x%xu);" % (T, f.i16 << 16),
+        "ilh": "%s = q_w(0x%xu);" % (T, f.i16 | (f.i16 << 16)),
+        "ila": "%s = q_w(0x%xu);" % (T, f.i18),
+        "iohl": "%s |= 0x%xu;" % (T, f.i16),
+        # ---- integer
+        "a": q("%s + %s" % (A, Bq)),
+        "sf": q("%s - %s" % (Bq, A)),
+        "ah": q("(vu16)%s + (vu16)%s" % (A, Bq)),
+        "sfh": q("(vu16)%s - (vu16)%s" % (Bq, A)),
+        "ai": q("%s + 0x%xu" % (A, u10)),
+        "ahi": q("(vu16)%s + (vu16)q_h(0x%x)" % (A, h10)),
+        "sfi": q("0x%xu - %s" % (u10, A)),
+        "sfhi": q("(vu16)q_h(0x%x) - (vu16)%s" % (h10, A)),
+        "cg": q("(vq)(%s + %s < %s) & 1" % (A, Bq, A)),
+        "bg": q("(vq)(%s <= %s) & 1" % (A, Bq)),
+        "addx": q("%s + %s + (%s & 1)" % (A, Bq, T)),
+        "sfx": q("%s + ~%s + (%s & 1)" % (Bq, A, T)),
+        "cgx": "{ vq x = %s + %s, y = x + (%s & 1); %s = ((vq)(x < %s) | (vq)(y < x)) & 1; }" % (A, Bq, T, T, A),
+        "bgx": q("((vq)(%s > %s) | ((vq)(%s == %s) & %s)) & 1" % (Bq, A, Bq, A, T)),
+        "and": q("%s & %s" % (A, Bq)),
+        "or": q("%s | %s" % (A, Bq)) if ra != rb else "%s = %s;" % (T, A),
+        "xor": q("%s ^ %s" % (A, Bq)),
+        "nand": q("~(%s & %s)" % (A, Bq)),
+        "nor": q("~(%s | %s)" % (A, Bq)),
+        "andc": q("%s & ~%s" % (A, Bq)),
+        "orc": q("%s | ~%s" % (A, Bq)),
+        "eqv": q("~(%s ^ %s)" % (A, Bq)),
+        "andi": q("%s & 0x%xu" % (A, u10)),
+        "ori": q("%s | 0x%xu" % (A, u10)) if u10 else "%s = %s;" % (T, A),
+        "xori": q("%s ^ 0x%xu" % (A, u10)),
+        "andhi": q("%s & q_h(0x%x)" % (A, h10)),
+        "orhi": q("%s | q_h(0x%x)" % (A, h10)),
+        "xorhi": q("%s ^ q_h(0x%x)" % (A, h10)),
+        "andbi": q("%s & q_b(0x%x)" % (A, b10)),
+        "orbi": q("%s | q_b(0x%x)" % (A, b10)),
+        "xorbi": q("%s ^ q_b(0x%x)" % (A, b10)),
+        "selb": q("(%s & ~%s) | (%s & %s)" % (A, C, Bq, C), f.rt4),
+        "shufb": "%s = q_shufb(%s, %s, %s);" % (R(f.rt4), A, Bq, C),
+        # ---- compares
+        "ceq": q("%s == %s" % (A, Bq)),
+        "ceqh": q("(vu16)%s == (vu16)%s" % (A, Bq)),
+        "ceqb": q("(vu8)%s == (vu8)%s" % (A, Bq)),
+        "cgt": q("(vs32)%s > (vs32)%s" % (A, Bq)),
+        "cgth": q("(vs16)%s > (vs16)%s" % (A, Bq)),
+        "cgtb": q("(vs8)%s > (vs8)%s" % (A, Bq)),
+        "clgt": q("%s > %s" % (A, Bq)),
+        "clgth": q("(vu16)%s > (vu16)%s" % (A, Bq)),
+        "clgtb": q("(vu8)%s > (vu8)%s" % (A, Bq)),
+        "ceqi": q("%s == 0x%xu" % (A, u10)),
+        "ceqhi": q("(vu16)%s == (vu16)q_h(0x%x)" % (A, h10)),
+        "ceqbi": q("(vu8)%s == (vu8)q_b(0x%x)" % (A, b10)),
+        "cgti": q("(vs32)%s > %d" % (A, si10)),
+        "cgthi": q("(vs16)%s > (vs16)q_h(0x%x)" % (A, h10)),
+        "cgtbi": q("(vs8)%s > (vs8)q_b(0x%x)" % (A, b10)),
+        "clgti": q("%s > 0x%xu" % (A, u10)),
+        "clgthi": q("(vu16)%s > (vu16)q_h(0x%x)" % (A, h10)),
+        "clgtbi": q("(vu8)%s > (vu8)q_b(0x%x)" % (A, b10)),
+        # ---- shifts and rotates
+        "rot": "%s = q_rotw(%s, %s);" % (T, A, Bq),
+        "rotm": "%s = q_shrw(%s, -%s);" % (T, A, Bq),
+        "rotma": "%s = q_sraw(%s, -%s);" % (T, A, Bq),
+        "shl": "%s = q_shlw(%s, %s);" % (T, A, Bq),
+        "roth": "%s = q_roth(%s, %s);" % (T, A, Bq),
+        "rothm": "%s = q_shrh(%s, (vq)-(vu16)%s);" % (T, A, Bq),
+        "rotmah": "%s = q_srah(%s, (vq)-(vu16)%s);" % (T, A, Bq),
+        "shlh": "%s = q_shlh(%s, %s);" % (T, A, Bq),
+        "roti": q("%s << %d | %s >> %d" % (A, rl, A, 32 - rl)) if rl else "%s = %s;" % (T, A),
+        "rotmi": imm_sh("vq", ">>", (-i7) & 63, 32),
+        "rotmai": imm_sh("vs32", ">>", (-i7) & 63, 32, True),
+        "shli": imm_sh("vq", "<<", i7 & 63, 32),
+        "rothi": q("(vu16)%s << %d | (vu16)%s >> %d" % (A, i7 & 15, A, 16 - (i7 & 15))) if i7 & 15 else "%s = %s;" % (T, A),
+        "rothmi": imm_sh("vu16", ">>", n, 16),
+        "rotmahi": imm_sh("vs16", ">>", n, 16, True),
+        "shlhi": imm_sh("vu16", "<<", i7 & 31, 16),
+        "rotqby": "%s = q_rotqby(%s, %s);" % (T, A, W(rb)),
+        "rotqbybi": "%s = q_rotqby(%s, %s >> 3);" % (T, A, W(rb)),
+        "rotqbyi": bytes_imm([(i - i7) & 15 for i in range(16)]),
+        "rotqmby": "%s = q_rotqmby(%s, (0 - %s) & 31);" % (T, A, W(rb)),
+        "rotqmbybi": "%s = q_rotqmby(%s, (0 - (%s >> 3)) & 31);" % (T, A, W(rb)),
+        "rotqmbyi": bytes_imm([i + n if i + n < 16 else None for i in range(16)]),
+        "shlqby": "%s = q_shlqby(%s, %s & 31);" % (T, A, W(rb)),
+        "shlqbybi": "%s = q_shlqby(%s, (%s >> 3) & 31);" % (T, A, W(rb)),
+        "shlqbyi": bytes_imm([i - rl if i >= rl else None for i in range(16)]),
+        "rotqbi": "%s = q_rotqbi(%s, %s);" % (T, A, W(rb)),
+        "rotqbii": "%s = q_rotqbi(%s, %d);" % (T, A, i7 & 7),
+        "rotqmbi": "%s = q_rotqmbi(%s, 0 - %s);" % (T, A, W(rb)),
+        "rotqmbii": "%s = q_rotqmbi(%s, %d);" % (T, A, (-i7) & 7),
+        "shlqbi": "%s = q_shlqbi(%s, %s);" % (T, A, W(rb)),
+        "shlqbii": "%s = q_shlqbi(%s, %d);" % (T, A, i7 & 7),
+        # ---- misc integer
+        "clz": scalar(rt, 4, "u32", "a.u32[i] ? (u32)__builtin_clz(a.u32[i]) : 32u", "a", (ra,)),
+        "cntb": scalar(rt, 16, "u8", "__builtin_popcount(a.u8[i])", "a", (ra,), "(u8)"),
+        "absdb": scalar(rt, 16, "u8", "a.u8[i] > b.u8[i] ? a.u8[i] - b.u8[i] : b.u8[i] - a.u8[i]", "ab", (ra, rb), "(u8)"),
+        "avgb": scalar(rt, 16, "u8", "(a.u8[i] + b.u8[i] + 1) >> 1", "ab", (ra, rb), "(u8)"),
+        "sumb": "{ v128 a = v_of(%s), b = v_of(%s), t; for (int i = 0; i < 4; i++) { t.u16[2*i+1] = b.u8[4*i] + b.u8[4*i+1] + b.u8[4*i+2] + b.u8[4*i+3]; t.u16[2*i] = a.u8[4*i] + a.u8[4*i+1] + a.u8[4*i+2] + a.u8[4*i+3]; } %s = q_of(t); }" % (A, Bq, T),
+        "xswd": q("(vs64)((vu64)%s << 32) >> 32" % A),
+        "xshw": q("(vs32)(%s << 16) >> 16" % A),
+        "xsbh": q("(vs16)((vu16)%s << 8) >> 8" % A),
+        "gb": "%s = q_pref(q_gb(%s));" % (T, A),
+        "gbh": "%s = q_pref(q_gbh(%s));" % (T, A),
+        "gbb": "%s = q_pref(q_gbb(%s));" % (T, A),
+        "fsm": "%s = q_fsm(%s);" % (T, W(ra)),
+        "fsmh": "%s = q_fsmh(%s);" % (T, W(ra)),
+        "fsmb": "%s = q_fsmb(%s);" % (T, W(ra)),
+        "orx": "%s = q_orx(%s);" % (T, A),
+        # ---- multiplies (16 x 16 on halfwords of each word)
+        "mpy": q("q_lo(%s) * q_lo(%s)" % (A, Bq)),
+        "mpyu": q("(%s & 0xFFFF) * (%s & 0xFFFF)" % (A, Bq)),
+        "mpyh": q("((%s >> 16) * %s) << 16" % (A, Bq)),
+        "mpys": q("(q_lo(%s) * q_lo(%s)) >> 16" % (A, Bq)),
+        "mpyhh": q("q_hi(%s) * q_hi(%s)" % (A, Bq)),
+        "mpyhhu": q("(%s >> 16) * (%s >> 16)" % (A, Bq)),
+        "mpyhha": q("(vs32)%s + q_hi(%s) * q_hi(%s)" % (T, A, Bq)),
+        "mpyhhau": q("%s + (%s >> 16) * (%s >> 16)" % (T, A, Bq)),
+        "mpyi": q("q_lo(%s) * %d" % (A, hs)),
+        "mpyui": q("(%s & 0xFFFF) * 0x%xu" % (A, h10)),
+        "mpya": q("q_lo(%s) * q_lo(%s) + (vs32)%s" % (A, Bq, C), f.rt4),
+        # ---- single precision
+        "fa": q("q_fadd(%s, %s)" % (A, Bq)),
+        "fs": q("q_fsub(%s, %s)" % (A, Bq)),
+        "fm": q("q_fmul(%s, %s)" % (A, Bq)),
+        "fma": q("q_fmadd(%s, %s, %s)" % (A, Bq, C), f.rt4),
+        "fms": q("q_fmadd(%s, %s, %s ^ Q_SGN)" % (A, Bq, C), f.rt4),
+        "fnms": q("q_fmadd(%s ^ Q_SGN, %s, %s)" % (A, Bq, C), f.rt4),
+        "fceq": q("q_feq(%s, %s)" % (A, Bq)),
+        "fcgt": q("q_fgt(%s, %s)" % (A, Bq)),
+        "fcmeq": q("q_abs(%s) == q_abs(%s)" % (A, Bq)),
+        "fcmgt": q("(vs32)q_abs(%s) > (vs32)q_abs(%s)" % (A, Bq)),
+        # estimates are computed exactly; fi then passes the estimate through
+        "frest": "%s = q_frest(%s);" % (T, A),
+        "frsqest": "%s = q_frsqest(%s);" % (T, A),
+        "fi": "%s = %s;" % (T, Bq),
+        "cflts": "%s = q_f2s(%s, %s);" % (T, A, sc),
+        "cfltu": "%s = q_f2u(%s, %s);" % (T, A, sc),
+        "csflt": q("__builtin_convertvector((vs32)%s, vf32) * %s" % (A, sc)),
+        "cuflt": q("__builtin_convertvector(%s, vf32) * %s" % (A, sc)),
+        "fesd": "%s = q_fesd(%s);" % (T, A),
+        "frds": "{ vf64 a = (vf64)%s; %s = (vq)(vf32){0, (float)a[0], 0, (float)a[1]}; }" % (A, T),
+        # ---- double precision
+        "dfa": q("(vf64)%s + (vf64)%s" % (A, Bq)),
+        "dfs": q("(vf64)%s - (vf64)%s" % (A, Bq)),
+        "dfm": q("(vf64)%s * (vf64)%s" % (A, Bq)),
+        "dfma": q("(vf64)%s * (vf64)%s + (vf64)%s" % (A, Bq, T)),
+        "dfms": q("(vf64)%s * (vf64)%s - (vf64)%s" % (A, Bq, T)),
+        "dfnms": q("(vf64)%s - (vf64)%s * (vf64)%s" % (T, A, Bq)),
+        "dfnma": q("-((vf64)%s * (vf64)%s + (vf64)%s)" % (A, Bq, T)),
+        "dfceq": q("(vf64)%s == (vf64)%s" % (A, Bq)),
+        "dfcgt": q("(vf64)%s > (vf64)%s" % (A, Bq)),
+        "dfcmeq": scalar(rt, 2, "u64", "fabs(a.f64[i]) == fabs(b.f64[i]) ? ~0ull : 0ull", "ab", (ra, rb)),
+        "dfcmgt": scalar(rt, 2, "u64", "fabs(a.f64[i]) > fabs(b.f64[i]) ? ~0ull : 0ull", "ab", (ra, rb)),
+    })
     if name == "dftsv":
-        return "spu_bad(s, B + 0x%x, 0x%08x);" % (a, f.w)
+        return "{ SYNC; spu_bad(s, B + 0x%x, 0x%08x); }" % (a, f.w)
     return m[name]
 
 
@@ -427,11 +450,12 @@ def gen_image(name, path, extra=()):
                 labels.update(found); entries.update(found)
     labels = {a for a in labels if lo <= a < hi}
     entries = {a for a in entries if lo <= a < hi}
-    out = ['#include "spu.h"', "", "void spu_img_%s(SPUContext *restrict s) {" % name,
-           "  const u32 B = s->base;", "  u32 pc = s->pc;", "dispatch:", "  switch (pc - B) {"]
+    out = ['#include "spu.h"', "#define SYNC memcpy(s->r, r, sizeof r)", "#define RELOAD memcpy(r, s->r, sizeof r)", "", "void spu_img_%s(SPUContext *restrict s) {" % name,
+           "  const u32 B = s->base;", "  u8 *const ls = s->ls;", "  u32 pc = s->pc;", "  vq r[128];", "  RELOAD;",
+           "dispatch:", "  switch (pc - B) {"]
     for e in sorted(entries):
         out.append("  case 0x%x: goto L_%05x;" % (e, e))
-    out.append("  default: s->pc = pc; return;")
+    out.append("  default: goto out;")
     out.append("  }")
     nunk = 0
     for a in range(lo, hi, 4):
@@ -439,13 +463,15 @@ def gen_image(name, path, extra=()):
         if a in labels:
             out.append("L_%05x:" % a)
         if op is None:
-            out.append("  spu_bad(s, B + 0x%x, 0x%08x); return;" % (a, w))
+            out.append("  SYNC; spu_bad(s, B + 0x%x, 0x%08x); return;" % (a, w))
             nunk += 1
             continue
         c = emit(op, F(w), a, labels, lo, hi)
         if c:
             out.append("  " + c)
-    out.append("  s->pc = B + 0x%x; return;" % hi)  # ran off the end of the text
+    out.append("  pc = B + 0x%x;" % hi)  # ran off the end of the text
+    # the index the compiler cannot know keeps r[] in memory (128 registers times thousands of labels is too much for SSA form)
+    out += ["out:", "  SYNC;", "  s->probe = r[s->status & 127][0];", "  s->pc = pc;"]
     out.append("}")
     return "\n".join(out) + "\n", dict(insns=(hi - lo) // 4, entries=len(entries), undecoded=nunk, entry=img.entry, lo=lo, hi=hi)
 

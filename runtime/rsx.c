@@ -22,6 +22,8 @@ extern u32 gcm_io_ea(void);
 u32 rsx_local_ea(u32 offset) { return AREA_RSX_BASE + offset; }
 u32 rsx_ea(u32 location, u32 offset) { return location ? gcm_io_ea() + offset : AREA_RSX_BASE + offset; }
 
+static u32 zpass_draws;
+
 static void add_range(u32 a) {
     u32 first = a & 0xFFFFFF, count = (a >> 24) + 1;
     if (cur.nranges && cur.first[cur.nranges - 1] + cur.count[cur.nranges - 1] == first) {   // merge contiguous
@@ -92,6 +94,18 @@ void rsx_method(u32 m, u32 a) {
         return;
     }
     switch (m) {
+    // Occlusion tests. The answer is always "visible": waiting for the GPU would stall it, and an object the game takes for
+    // hidden is not drawn at all. 0x17C8 clears the counter, 0x1800 stores {time, pixels, 0} as report number offset / 16.
+    case 0x17C8: zpass_draws = 0; break;
+    case 0x1800: {
+        extern u32 gcm_report_ea(u32 dma, u32 offset);
+        u32 ea = gcm_report_ea(RSX_REG(0x01A8), a & 0xFFFFFF), type = a >> 24;
+        if (!ea) break;
+        wr64(ea, plat_usec() * 1000);
+        wr32(ea + 8, type == 1 ? (zpass_draws ? 0x8000 : 0) : 0);
+        wr32(ea + 12, 0);
+        break;
+    }
     case NV4097_SET_TRANSFORM_PROGRAM_LOAD: vp_cursor = a * 4; break;
     case NV4097_SET_TRANSFORM_CONSTANT_LOAD: const_cursor = a * 4; break;
     case NV4097_SET_BEGIN_END:
@@ -111,6 +125,7 @@ void rsx_method(u32 m, u32 a) {
             }
             if (cur.nranges) {
                 n_draws++;
+                zpass_draws++;
                 if (gfx_on > 0) gfx_draw(&cur);
             }
         }

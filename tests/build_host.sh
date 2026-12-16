@@ -10,7 +10,7 @@ SV=10.0.19041.0
 export PATH="/c/Program Files (x86)/Microsoft Visual Studio/2019/BuildTools/VC/Tools/MSVC/14.29.30133/bin/Hostx64/x64:$PATH"
 INC="-isystem \"$VC/include\" -isystem \"$SDK/Include/$SV/ucrt\" -isystem \"$SDK/Include/$SV/um\" -isystem \"$SDK/Include/$SV/shared\""
 export CC="$BIN/clang.exe"
-export CFLAGS="--target=x86_64-pc-windows-msvc ${OPT:--O1} -g -gcodeview -w -fno-strict-aliasing -fwrapv -ffp-contract=off -Iruntime -Igen"
+export CFLAGS="--target=x86_64-pc-windows-msvc ${OPT:--O1} -g -gcodeview -w -fno-strict-aliasing -fwrapv -ffp-contract=off -mssse3 -Iruntime -Igen"
 export INC
 mkdir -p build/host
 J=${J:-$(nproc)}

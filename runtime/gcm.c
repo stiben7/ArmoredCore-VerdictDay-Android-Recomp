@@ -50,6 +50,32 @@ static void do_flip(PPUContext *c, u32 id) {
     if (flip_handler) hle_call_guest(c, flip_handler, 1, (u64)1);
 }
 
+// ACVD_PROF=1: where the graphics thread spends its time, once per 60 flips
+static u64 prof_wait[4], prof_n[4];   // 0 FIFO empty, 1 label, 2 jump to self (waiting for an SPU), 3 flip
+static u32 prof_addr[4];
+static int prof = -1;
+static void prof_add(int k, u64 t0, u32 addr) { prof_wait[k] += plat_usec() - t0; prof_n[k]++; prof_addr[k] = addr; }
+static void prof_report(void) {
+    static u64 last, n;
+    extern void gfx_prof(void);
+    if (prof < 0) prof = getenv("ACVD_PROF") != NULL;
+    if (!prof || ++n % 60) return;
+    u64 now = plat_usec();
+    LOGW("[prof] 60 flips in %llu ms; graphics thread waits: FIFO %llu ms (%llu), label %llu ms (%llu, 0x%x), SPU patch %llu ms (%llu, @0x%x), flip %llu ms",
+         (unsigned long long)(now - last) / 1000, (unsigned long long)prof_wait[0] / 1000, (unsigned long long)prof_n[0],
+         (unsigned long long)prof_wait[1] / 1000, (unsigned long long)prof_n[1], prof_addr[1], (unsigned long long)prof_wait[2] / 1000,
+         (unsigned long long)prof_n[2], prof_addr[2], (unsigned long long)prof_wait[3] / 1000);
+    gfx_prof();
+    last = now;
+    memset(prof_wait, 0, sizeof prof_wait); memset(prof_n, 0, sizeof prof_n);
+}
+
+// report memory: 2048 local reports next to the labels, or main memory mapped at IO offset 0x0E000000
+u32 gcm_report_ea(u32 dma, u32 offset) {
+    if (dma == 0xBAD68000) return 0x0E000000 + offset < io_size ? io_ea + 0x0E000000 + offset : 0;
+    return offset < 2048 * 16 ? GCM_REPORTS + offset : 0;
+}
+
 static void *rsx_thread(void *arg) {
     (void)arg;
     PPUContext *c = thread_attach("rsx");
@@ -57,9 +83,38 @@ static void *rsx_thread(void *arg) {
     u64 idle = 0;
     while (rsx_running) {
         u32 put = rd32(GCM_CTRL), get = rd32(GCM_CTRL + 4);
-        if (put == get) { if (++idle > 64) plat_usleep(100); else plat_yield(); continue; }
+        if (put == get) {
+            u64 t0 = plat_usec();
+            if (++idle > 64) plat_usleep(100); else plat_yield();
+            prof_add(0, t0, get);
+            continue;
+        }
         idle = 0;
         u32 cmd = rd32(off_to_ea(get));
+        extern volatile int gfx_list;   // control word "draws": also write that frame's commands to run/fifo.txt
+        static FILE *ff;
+        if (gfx_list == 2 && !ff) ff = fopen("run/fifo.txt", "w");
+        if (gfx_list != 2 && ff) { fclose(ff); ff = NULL; }
+        if (ff && cmd) {
+            u32 cnt = (cmd & 0xA0000003) ? 0 : (cmd >> 18) & 0x7FF;
+            fprintf(ff, "%08x %08x", get, cmd);
+            if (cnt) fprintf(ff, " m%04x", cmd & 0xFFFC);
+            for (u32 i = 0; i < cnt && i < (cmd == 0x40fc0100 || cmd == 0x407c0100 ? 63 : 12); i++) fprintf(ff, " %08x", rd32(off_to_ea(get + 4 + 4 * i)));
+            fputc(10, ff);
+            u32 to = cmd & 0x1FFFFFFC;
+            if ((cmd & 0xE0000003) == 0x20000000 && to > get && to - get <= 0x200)   // a slot jumped over: show what is in it
+                for (u32 o = 0; o < to - get; o += 32) {
+                    fprintf(ff, "    +%03x", o);
+                    for (u32 k = 0; k < 32; k += 4) fprintf(ff, " %08x", rd32(off_to_ea(get + o + k)));
+                    fputc(10, ff);
+                }
+        }
+        if (cmd == (0x20000000 | get) || cmd == (get | 1)) {   // jump to itself: an SPU replaces it when its data is ready
+            u64 t0 = plat_usec();
+            for (u32 n = 0; rd32(off_to_ea(get)) == cmd && rsx_running; n++) if (n > 200) plat_usleep(50); else plat_yield();
+            prof_add(2, t0, get);
+            continue;
+        }
         if ((cmd & 0xE0000003) == 0x20000000) { wr32(GCM_CTRL + 4, cmd & 0x1FFFFFFC); continue; }  // old jump
         if ((cmd & 0x00000003) == 0x00000001) { wr32(GCM_CTRL + 4, cmd & 0xFFFFFFFC); continue; }  // new jump
         if ((cmd & 0x00000003) == 0x00000002) {                                                    // call
@@ -95,13 +150,14 @@ static void *rsx_thread(void *arg) {
                     }
                     if (dt > 200) plat_usleep(50); else plat_yield();
                 }
+                prof_add(1, t0, sema_off);
                 break;
             }
             case 0x006C: wr32(GCM_LABELS + sema_off, a); break;    // SEMAPHORE_RELEASE
             case 0x1D6C: sema4097 = a; break;
             case 0x1D70: wr32(GCM_LABELS + sema4097, (a & 0xFF00FF00) | ((a & 0xFF) << 16) | ((a >> 16) & 0xFF)); break;
             case 0x1D74: wr32(GCM_LABELS + sema4097, a); break;
-            case 0xFEAC: rsx_flip(a); do_flip(c, a); break;         // GCM_FLIP_COMMAND
+            case 0xFEAC: { u64 t0 = plat_usec(); rsx_flip(a); do_flip(c, a); prof_add(3, t0, a); prof_report(); break; }         // GCM_FLIP_COMMAND
             default: rsx_method(m, a); break;
             }
         }

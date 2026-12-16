@@ -5,8 +5,9 @@ A reference model written directly from the SPU ISA in big-endian lane terms (in
 of the byte-reversed host layout the generated C uses) is run against the generated C for
 random encodings and register values. Prints mismatches; exit status 1 if any.
 
-usage: python tests/spu_difftest.py [cases per op]
+usage: python tests/spu_difftest.py [cases per op] [--adb]     (--adb: run the arm64 code on a connected device)
 """
+import math
 import os
 import random
 import struct
@@ -29,18 +30,23 @@ def s(v, bits):
 def W(q, i): return int.from_bytes(q[4 * i:4 * i + 4], "big")
 def H(q, i): return int.from_bytes(q[2 * i:2 * i + 2], "big")
 def D(q, i): return int.from_bytes(q[8 * i:8 * i + 8], "big")
-def F(q, i): return struct.unpack(">f", q[4 * i:4 * i + 4])[0]
+def F(q, i):   # SPU single: no infinity or NaN, exponent 255 is an ordinary binade, denormals are 0
+    w = W(q, i)
+    e, m = w >> 23 & 255, w & 0x7FFFFF
+    return (-1.0 if w >> 31 else 1.0) * (0.0 if e == 0 else (1 + m / 2.0 ** 23) * 2.0 ** (e - 127))
 def DF(q, i): return struct.unpack(">d", q[8 * i:8 * i + 8])[0]
 def fromW(ws): return b"".join((w & M32).to_bytes(4, "big") for w in ws)
 def fromH(hs): return b"".join((h & M16).to_bytes(2, "big") for h in hs)
 def fromB(bs): return bytes(x & 0xFF for x in bs)
 def fromD(ds): return b"".join((d & M64).to_bytes(8, "big") for d in ds)
 def f32(x):
-    try:
-        return struct.unpack(">f", struct.pack(">f", x))[0]
-    except OverflowError:
-        return float("inf") if x > 0 else float("-inf")
-def fromF(fs): return b"".join(struct.pack(">f", f32(x)) for x in fs)
+    return F(encF(x), 0)
+def encF(x):
+    if abs(x) >= 2.0 ** 128:   # too large for the host format
+        m, e = math.frexp(abs(x))
+        return (0x80000000 * (x < 0) | (0x7FFFFFFF if e > 129 else 255 << 23 | int((m * 2 - 1) * 2 ** 23))).to_bytes(4, "big")
+    return struct.pack(">f", x) if abs(x) < 3.4028235e38 else struct.pack(">f", math.copysign(3.4028234e38, x))
+def fromF(fs): return b"".join(encF(x) for x in fs)
 def fromDF(fs): return b"".join(struct.pack(">d", x) for x in fs)
 def Q(q): return int.from_bytes(q, "big")
 def fromQ(v): return (v & ((1 << 128) - 1)).to_bytes(16, "big")
@@ -102,6 +108,10 @@ def sat_u(x):
     if x >= 2 ** 32: return M32
     return int(x)
 
+
+# the PC build multiplies and adds in two steps; its rounding is accepted too
+TWO_STEP = {"fma": ff(lambda x, y, z, o: f32(x * y) + z), "fms": ff(lambda x, y, z, o: f32(x * y) - z),
+            "fnms": ff(lambda x, y, z, o: z - f32(x * y))}
 
 # o = fields object (F from spu_gen); each returns the 16 result bytes (BE)
 REF = {
@@ -196,8 +206,7 @@ REF = {
     "mpyui": ww(lambda x, y, z, t, o: (x & M16) * (o.si10 & M16)),
     "mpya": ww(lambda x, y, z, t, o: s(x, 16) * s(y, 16) + z),
     "fa": ff(lambda x, y, z, o: x + y), "fs": ff(lambda x, y, z, o: x - y), "fm": ff(lambda x, y, z, o: x * y),
-    "fma": ff(lambda x, y, z, o: f32(x * y) + z), "fms": ff(lambda x, y, z, o: f32(x * y) - z),
-    "fnms": ff(lambda x, y, z, o: z - f32(x * y)),
+    "fma": ff(lambda x, y, z, o: x * y + z), "fms": ff(lambda x, y, z, o: x * y - z), "fnms": ff(lambda x, y, z, o: z - x * y),
     "fceq": ww(lambda x, y, z, t, o: M32 if F(fromW([x]), 0) == F(fromW([y]), 0) else 0),
     "fcgt": ww(lambda x, y, z, t, o: M32 if F(fromW([x]), 0) > F(fromW([y]), 0) else 0),
     "fcmeq": ww(lambda x, y, z, t, o: M32 if abs(F(fromW([x]), 0)) == abs(F(fromW([y]), 0)) else 0),
@@ -235,6 +244,8 @@ def encode(name, rnd):
 
 
 def rand_q(rnd, kind):
+    if kind == "f" and rnd.random() < 0.3:   # masks and huge numbers used as floats
+        return fromW([rnd.choice([0, M32, 0x80000000, 0x7FFFFFFF, 0x7F800000, 0x3F800000, 0xFF812345, 0x7F7FFFFF, 0xC1200000]) for _ in range(4)])
     if kind == "f":
         return fromF([rnd.choice([rnd.uniform(-1e4, 1e4), rnd.uniform(-2, 2), float(rnd.randrange(-9, 9))]) for _ in range(4)])
     if kind == "d":
@@ -261,7 +272,7 @@ def main():
             if k % 5 == 1:
                 regs[2] = regs[1]  # equal operands for compares
             cases.append((name, w, regs))
-    out = ['#include "spu.h"', "#include <stdio.h>", "u8 *G;",
+    out = ['#include "spu.h"', "#include <stdio.h>", "u8 *G;", "#define SYNC memcpy(s->r, r, sizeof r)", "#define RELOAD memcpy(r, s->r, sizeof r)",
            "u32 spu_rdch(SPUContext *s, u32 ch) { return 0; }", "u32 spu_rchcnt(SPUContext *s, u32 ch) { return 0; }",
            "void spu_wrch(SPUContext *s, u32 ch, u32 v) {}", "int spu_stop(SPUContext *s, u32 c, u32 p) { return 1; }",
            "void spu_halt(SPUContext *s, u32 pc) {}", "void spu_bad(SPUContext *s, u32 pc, u32 i) {}",
@@ -270,10 +281,10 @@ def main():
            "static SPUContext ctx;"]
     for k, (name, w, regs) in enumerate(cases):
         c = g.emit(name, g.F(w), 0x100, set(), 0, 0x40000)
-        out.append("static void c%d(void) { SPUContext *s = &ctx; const u32 B = 0; (void)B;" % k)
+        out.append("static __attribute__((noinline)) void c%d(void) { SPUContext *s = &ctx; const u32 B = 0; u32 pc; vq r[128]; u8 *ls = 0; (void)B;" % k)
         out.append("  ld(&s->r[%d], \"%s\"); ld(&s->r[%d], \"%s\"); ld(&s->r[%d], \"%s\"); ld(&s->r[%d], \"%s\");" %
                    (RT, regs[0].hex(), RA, regs[1].hex(), RB, regs[2].hex(), RC, regs[3].hex()))
-        out.append("  %s pr(%d, s->r[%d]); }" % (c, k, RT))
+        out.append("  RELOAD; %s pr(%d, v_of(r[%d])); }" % (c, k, RT))
     out.append("int main(void) {")
     out += ["  c%d();" % k for k in range(len(cases))]
     out.append("  return 0; }")
@@ -282,9 +293,19 @@ def main():
     src = os.path.join(tmp, "t.c")
     exe = os.path.join(tmp, "t.exe")
     open(src, "w", newline="\n").write("\n".join(out) + "\n")
-    subprocess.check_call(["bash", os.path.join(ROOT, "tests", "hostcc.sh"), exe, src, "-I" + os.path.join(ROOT, "runtime"), "-O0"])
+    run = [exe]
+    if "--adb" in sys.argv:
+        ndk = os.environ.get("NDK", "C:/android-ndk-r30")
+        cc = ndk + "/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
+        subprocess.check_call([cc, "--target=aarch64-linux-android30", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv",
+                               "-ffp-contract=off", "-I" + os.path.join(ROOT, "runtime"), "-o", exe + ".arm64", src, "-lm"])
+        subprocess.check_call(["adb", "push", exe + ".arm64", "/data/local/tmp/spu_difftest"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["adb", "shell", "chmod 755 /data/local/tmp/spu_difftest"])
+        run = ["adb", "shell", "/data/local/tmp/spu_difftest"]
+    else:
+        subprocess.check_call(["bash", os.path.join(ROOT, "tests", "hostcc.sh"), exe, src, "-I" + os.path.join(ROOT, "runtime"), "-O0"])
     got = {}
-    for line in subprocess.run([exe], capture_output=True, text=True).stdout.splitlines():
+    for line in subprocess.run(run, capture_output=True, text=True).stdout.splitlines():
         k, h = line.split()
         got[int(k)] = bytes.fromhex(h)
     bad = {}
@@ -294,7 +315,9 @@ def main():
         have = got.get(k)
         if have != want:
             if name in FLOAT and have is not None:  # allow 1 ulp of float slop from different rounding paths
-                ok = all(abs(W(have, i) - W(want, i)) <= 1 for i in range(4))
+                alt = TWO_STEP.get(name, REF[name])(a, b, c, t, g.F(w))
+                ok = all(min(abs(W(have, i) - W(want, i)), abs(W(have, i) - W(alt, i))) <= 1 or
+                         not (W(have, i) | W(want, i)) & M32 >> 1 for i in range(4))   # +0 and -0 are the same
                 if ok:
                     continue
             bad.setdefault(name, []).append((w, regs, want, have))

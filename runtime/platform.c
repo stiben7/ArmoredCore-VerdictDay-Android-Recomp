@@ -156,6 +156,11 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *e) {
             (unsigned long long)(rip - base), (void *)fa);
     if (fa >= (uintptr_t)G && fa < (uintptr_t)G + 0x100000000ull) fprintf(stderr, " = guest 0x%08llx", (unsigned long long)(fa - (uintptr_t)G));
     fprintf(stderr, "\n");
+    void *st[24];
+    int ns = CaptureStackBackTrace(0, 24, st, NULL);
+    fprintf(stderr, "host stack (exe+):");
+    for (int i = 0; i < ns; i++) fprintf(stderr, " 0x%llx", (unsigned long long)((uintptr_t)st[i] - base));
+    fprintf(stderr, "\n");
     if (plat_crash_hook) plat_crash_hook();
     fflush(stderr);
     TerminateProcess(GetCurrentProcess(), 3);

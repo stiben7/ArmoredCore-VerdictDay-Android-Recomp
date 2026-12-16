@@ -192,6 +192,19 @@ static void dma(SPUThread *t, int get, u32 lsa, u32 ea, u32 size) {
     if ((u64)ea + size > 0x100000000ull) { LOGE("[spu] %s: DMA ea 0x%x size 0x%x wraps the address space", t->name, ea, size); return; }
     lsa &= 0x3FFFF;
     if (lsa + size > LS_SIZE) { LOGE("[spu] %s: DMA past LS end (lsa 0x%x size 0x%x)", t->name, lsa, size); size = LS_SIZE - lsa; }
+    if (ea < 0x10000) {   // nothing is mapped there: a null pointer in a job's input
+        static volatile int n;
+        if (n < 20) {
+            int k = __sync_fetch_and_add(&n, 1);
+            LOGE("[spu] %s: DMA %s at null: ls 0x%x ea 0x%x size 0x%x, image base 0x%x pc 0x%x lr 0x%x sp 0x%x", t->name, get ? "get" : "put",
+                 lsa, ea, size, t->ctx.base, t->ctx.pc, t->ctx.r[0].u32[3], t->ctx.r[1].u32[3]);
+            const char *d = getenv("ACVD_NULL_DUMP");   // ACVD_NULL_DUMP=file: local store and registers of the first one
+            FILE *f = d && !k ? fopen(d, "wb") : NULL;
+            if (f) { fwrite(t->ctx.ls, 1, LS_SIZE, f); fwrite(t->ctx.r, 16, 128, f); fclose(f); }
+        }
+        if (get) memset(t->ctx.ls + lsa, 0, size);
+        return;
+    }
     if (get) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         memcpy(t->ctx.ls + lsa, G + ea, size);
@@ -199,6 +212,10 @@ static void dma(SPUThread *t, int get, u32 lsa, u32 ea, u32 size) {
         memcpy(G + ea, t->ctx.ls + lsa, size);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
+    extern volatile int gfx_list;   // control word "draws": also list what the jobs transfer during that frame
+    if (gfx_list == 2)
+        LOGW("[dma] %s %s ls 0x%05x ea 0x%08x size 0x%x: %08x %08x %08x %08x | pc %x", t->name, get ? "get" : "PUT", lsa, ea, size,
+             rd32(ea), rd32(ea + 4), rd32(ea + 8), rd32(ea + 12), t->ctx.pc);
 }
 
 static void dma_list(SPUThread *t, int get) {
@@ -410,7 +427,7 @@ void spu_wrch(SPUContext *s, u32 ch, u32 v) {
     case SPU_WrOutMbox: t->out_mbox = v; return;
     case SPU_WrOutIntrMbox: send_event(t, v); return;
     case SPU_WrSRR0: s->srr0 = v; return;
-    case SPU_WrDec: case MFC_WrMSSyncReq: return;
+    case SPU_WrDec: case MFC_WrMSSyncReq: case 69: case 70: return;   // 69/70: profiler bookmarks
     }
     LOGE("[spu] %s: wrch %u <- 0x%x not supported", t->name, ch, v);
 }

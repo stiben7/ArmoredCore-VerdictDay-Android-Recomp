@@ -137,6 +137,8 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
            "  uint m = (u >> 13) & 1023u; if (e <= 0) return s; if (e >= 31) return s | 0x7bffu; return s | (uint(e) << 10) | m; }\n"
            "vec4 up2(float f) { uint u = floatBitsToUint(f); return vec4(h2f(u & 65535u), h2f(u >> 16), 0.0, 0.0); }\n"
            "float pk2(vec4 v) { return uintBitsToFloat(f2h(v.x) | (f2h(v.y) << 16)); }\n"
+           "vec4 d2c(float d) { uint z = uint(d * 16777215.0 + 0.5);\n"
+           "  return vec4(float((z >> 8) & 255u), float(z & 255u), 0.0, float(z >> 16)) / 255.0; }\n"
            "vec4 up16(float f) { uint u = floatBitsToUint(f); return vec4(float(u & 65535u), float(u >> 16), 0.0, 0.0) / 65535.0; }\n"
            "float pk16(vec4 v) { uvec2 q = uvec2(clamp(v.xy, 0.0, 1.0) * 65535.0 + 0.5); return uintBitsToFloat(q.x | (q.y << 16)); }\n");
     bp(&b, "void prog() {\n");
@@ -200,6 +202,7 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
 
         u32 unit = BITS(i->dst, 17, 4);
         const char *tc = tex_coord(tex_dims, unit);
+        int zc = (int)(tex_dims >> (48 + unit)) & 1;   // a depth buffer read as A8R8G8B8
         char e[700];
         switch (op) {
         case 1: sprintf(e, "%s", s0); break;
@@ -256,6 +259,11 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
         case 59: sprintf(e, "(%s * inversesqrt(%s.x))", s0, s1); break;
         case 60: sprintf(e, "vec4(1.0, %s.y, %s.y > 0.0 ? exp2(%s.w) : 0.0, 1.0)", s0, s0, s0); break;
         default: sprintf(e, "vec4(0.0) /* op %u */", op); break;
+        }
+        if (zc && (op == OP_TEX || op == OP_TXP || op == OP_TXD || op == OP_TXL || op == OP_TXB)) {
+            char z[700];
+            snprintf(z, sizeof z, "d2c(%.600s.x)", e);
+            strcpy(e, z);
         }
         // result modifiers: texture _bx2, scale, precision clamp, saturate
         char v[900];

@@ -46,6 +46,7 @@ static void script_init(void) {
 }
 
 static volatile uint16_t ctl_bits;   // from the ACVD_CTL file, below
+static volatile u32 ctl_stick = 0x80808080;   // lx ly rx ry
 static uint16_t script_buttons(void) {
     u64 t = plat_usec() - t0;
     uint16_t b = ctl_bits;
@@ -54,8 +55,14 @@ static uint16_t script_buttons(void) {
     return b;
 }
 
+static void script_apply(PadState *s) {
+    s->buttons |= script_buttons();
+    u32 v = ctl_stick;
+    if (v != 0x80808080) { s->lx = v >> 24; s->ly = v >> 16; s->rx = v >> 8; s->ry = v; }
+}
+
 // ACVD_CTL=file: commands read from that file while running, then the file is removed. Words: button names (pressed one
-// after another, 150 ms each), "threads" (log every guest thread's call chain), "spu" (the same for SPU threads), "stacks" (host call stacks), "peek:ADDR" (log 64 bytes), "log:N".
+// after another, 150 ms each), "draws" (list the draws of one frame), "threads" (log every guest thread's call chain), "spu" (the same for SPU threads), "stacks" (host call stacks), "peek:ADDR" (log 64 bytes), "log:N", "stick:lx,ly,rx,ry,ms".
 static void *ctl_main(void *path) {
     for (;;) {
         plat_usleep(100000);
@@ -70,8 +77,16 @@ static void *ctl_main(void *path) {
             if (!strcmp(w, "threads")) thread_dump_all();
             else if (!strcmp(w, "stacks")) plat_dump_stacks();
             else if (!strcmp(w, "spu")) spu_dump_all("run");
+            else if (!strcmp(w, "draws")) { extern volatile int gfx_list; gfx_list = 1; }
             else if (!strcmp(w, "trace")) thread_trace_main(200, "run/trace.tsv");
             else if (!strncmp(w, "log:", 4)) g_log_level = atoi(w + 4);
+            else if (!strncmp(w, "stick:", 6)) {   // stick:lx,ly,rx,ry,ms  (0..255, middle 128)
+                unsigned a = 128, b = 128, p = 128, q = 128, ms = 200;
+                sscanf(w + 6, "%u,%u,%u,%u,%u", &a, &b, &p, &q, &ms);
+                ctl_stick = (a & 255) << 24 | (b & 255) << 16 | (p & 255) << 8 | (q & 255);
+                plat_usleep(ms * 1000);
+                ctl_stick = 0x80808080;
+            }
             else if (!strncmp(w, "peek:", 5)) {
                 u32 a = (u32)strtoul(w + 5, NULL, 16);
                 LOGW("[peek] %08x: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", a, rd32(a), rd32(a + 4),
@@ -165,7 +180,7 @@ void input_poll(int port, PadState *s) {
         if (key(VK_NUMPAD8)) s->ry = 0;
         if (key(VK_NUMPAD5)) s->ry = 255;
     }
-    s->buttons |= script_buttons();
+    script_apply(s);
 }
 #else
 // Android: the activity (android/main.c) feeds the gamepad state. Presses are latched until the game has polled once, so a
@@ -190,7 +205,7 @@ void input_poll(int port, PadState *s) {
     latched = 0;
     pthread_mutex_unlock(&feed_lock);
     s->connected = 1;
-    s->buttons |= script_buttons();
+    script_apply(s);
 }
 #endif
 
