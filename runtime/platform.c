@@ -121,6 +121,30 @@ void plat_watch_init(void) {
     watch_addr = (uint32_t)strtoul(w, NULL, 16) & ~3u;
     CreateThread(NULL, 0, watch_thread, NULL, 0, NULL);
 }
+// ACVD_CRASH_MEM=file: on a crash write all guest memory there (sparse file, offset = guest address)
+static void dump_memory(const char *path) {
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD n;
+    DeviceIoControl(h, 0x900C4 /* FSCTL_SET_SPARSE */, NULL, 0, NULL, 0, &n, NULL);
+    for (uint64_t a = 0; a < 0x100000000ull;) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(G + a, &mi, sizeof mi)) break;
+        uint64_t end = (uint64_t)((uint8_t *)mi.BaseAddress - G) + mi.RegionSize;
+        if (end > 0x100000000ull) end = 0x100000000ull;
+        if (mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            LARGE_INTEGER o;
+            o.QuadPart = (LONGLONG)a;
+            SetFilePointerEx(h, o, NULL, FILE_BEGIN);
+            for (uint64_t p = a; p < end; p += n) {
+                n = end - p > 0x1000000 ? 0x1000000 : (DWORD)(end - p);
+                if (!WriteFile(h, G + p, n, &n, NULL) || !n) break;
+            }
+        }
+        a = end;
+    }
+    CloseHandle(h);
+}
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS *e) {
     DWORD code = e->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_SINGLE_STEP && watch_step) {
@@ -163,6 +187,7 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *e) {
     fprintf(stderr, "\n");
     if (plat_crash_hook) plat_crash_hook();
     fflush(stderr);
+    if (getenv("ACVD_CRASH_MEM")) dump_memory(getenv("ACVD_CRASH_MEM"));
     TerminateProcess(GetCurrentProcess(), 3);
     return EXCEPTION_CONTINUE_SEARCH;
 }

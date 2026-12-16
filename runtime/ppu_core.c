@@ -1,6 +1,7 @@
 // Core PPU runtime: indirect-call dispatch, vector helpers, atomics, timebase.
 #include "ppu.h"
 #include "ppu_inline.h"
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -139,13 +140,19 @@ void vec_stvrx(u32 ea, v128 v) {
     for (unsigned k = 0; k < n; k++) G[base + k] = VB(v, 16 - n + k);
 }
 
-// Reservations are emulated as compare-and-swap against the value seen by lwarx/ldarx.
+// Reservations: the line's version must be the one lwarx/ldarx saw, and (for plain stores, which do not change the
+// version) the word itself must still hold the same value.
+u32 line_ver[4096];
+void line_wait(void) { plat_yield(); }
 int ppu_stwcx(PPUContext *c, u64 ea, u32 v) {
     if (c->reserve_addr != (u32)ea) return 0;
     c->reserve_addr = ~0ull;
     u32 *p = (u32 *)(G + (u32)ea);
     u32 expect = __builtin_bswap32((u32)c->reserve_val);
-    return __atomic_compare_exchange_n(p, &expect, __builtin_bswap32(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!line_try((u32)ea, c->reserve_ver)) return 0;
+    int ok = __atomic_compare_exchange_n(p, &expect, __builtin_bswap32(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    line_done((u32)ea);
+    return ok;
 }
 
 int ppu_stdcx(PPUContext *c, u64 ea, u64 v) {
@@ -153,5 +160,8 @@ int ppu_stdcx(PPUContext *c, u64 ea, u64 v) {
     c->reserve_addr = ~0ull;
     u64 *p = (u64 *)(G + (u32)ea);
     u64 expect = __builtin_bswap64(c->reserve_val);
-    return __atomic_compare_exchange_n(p, &expect, __builtin_bswap64(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!line_try((u32)ea, c->reserve_ver)) return 0;
+    int ok = __atomic_compare_exchange_n(p, &expect, __builtin_bswap64(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    line_done((u32)ea);
+    return ok;
 }

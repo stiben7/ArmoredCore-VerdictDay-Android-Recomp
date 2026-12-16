@@ -26,6 +26,7 @@ struct SPUThread {
     u32 tag_mask, atomic_stat;
     u32 mfc_count, mfc_last;  // for spu_dump_all
     u32 rsv_addr;             // getllar reservation: line address | 1 (0 = none)
+    u32 rsv_ver;              // version of that line (ppu.h line_ver)
     u8 rsv_data[128];
     // events / mailboxes
     u32 event_mask, out_mbox, in_mbox[4], in_mbox_n;

@@ -209,7 +209,10 @@ static void dma(SPUThread *t, int get, u32 lsa, u32 ea, u32 size) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         memcpy(t->ctx.ls + lsa, G + ea, size);
     } else {
+        int small = size <= 128 && (ea & 127) + size <= 128;   // may hit a line somebody has reserved
+        if (small) line_take(ea);
         memcpy(G + ea, t->ctx.ls + lsa, size);
+        if (small) line_done(ea);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
     extern volatile int gfx_list;   // control word "draws": also list what the jobs transfer during that frame
@@ -241,10 +244,14 @@ static void getllar(SPUThread *t) {
     u32 ea = t->mfc_eal & ~127u, lsa = t->mfc_lsa & 0x3FF80;
     plat_mutex_lock(&rsv_lock);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    for (int i = 0; i < 16; i++) {
-        u64 v = __atomic_load_n((u64 *)(G + ea + 8 * i), __ATOMIC_RELAXED);
-        memcpy(t->rsv_data + 8 * i, &v, 8);
-    }
+    do {
+        t->rsv_ver = line_begin(ea);
+        for (int i = 0; i < 16; i++) {
+            u64 v = __atomic_load_n((u64 *)(G + ea + 8 * i), __ATOMIC_RELAXED);
+            memcpy(t->rsv_data + 8 * i, &v, 8);
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    } while (__atomic_load_n(LINE_VER(ea), __ATOMIC_ACQUIRE) != t->rsv_ver);
     plat_mutex_unlock(&rsv_lock);
     memcpy(t->ctx.ls + lsa, t->rsv_data, 128);
     t->rsv_addr = ea | 1;   // bit 0 marks "valid" (ea is 128-aligned)
@@ -278,7 +285,10 @@ static void putllc(SPUThread *t) {
     int ok = 0;
     if (t->rsv_addr == (ea | 1)) {
         plat_mutex_lock(&rsv_lock);
-        ok = line_store(ea, t->rsv_data, t->ctx.ls + lsa);
+        if (line_try(ea, t->rsv_ver)) {
+            ok = line_store(ea, t->rsv_data, t->ctx.ls + lsa);
+            line_done(ea);
+        }
         plat_mutex_unlock(&rsv_lock);
     }
     t->rsv_addr = 0;
@@ -297,11 +307,13 @@ static void putllc(SPUThread *t) {
 static void putlluc(SPUThread *t, int q) {
     u32 ea = t->mfc_eal & ~127u, lsa = t->mfc_lsa & 0x3FF80;
     plat_mutex_lock(&rsv_lock);
+    line_take(ea);
     for (int i = 0; i < 16; i++) {
         u64 n;
         memcpy(&n, t->ctx.ls + lsa + 8 * i, 8);
         __atomic_store_n((u64 *)(G + ea + 8 * i), n, __ATOMIC_SEQ_CST);
     }
+    line_done(ea);
     plat_mutex_unlock(&rsv_lock);
     if (t->rsv_addr == (ea | 1)) t->rsv_addr = 0;
     if (!q) t->atomic_stat = 2;    // MFC_PUTLLUC_SUCCESS

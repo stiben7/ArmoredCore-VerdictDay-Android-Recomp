@@ -893,9 +893,9 @@ def emit31(a, w, rd, ra, rb, rc):
         return "vec_stvrx((u32)(%s), %s);" % (ea, V(rs))
     # atomics
     if xo == 20:
-        return "{ u64 ea = %s; c->reserve_addr = (u32)ea; c->reserve_val = rd32(ea); %s = c->reserve_val; }" % (ea, R(rd))
+        return "{ u64 ea = %s; c->reserve_addr = (u32)ea; c->reserve_ver = line_begin((u32)ea); c->reserve_val = rd32(ea); %s = c->reserve_val; }" % (ea, R(rd))
     if xo == 84:
-        return "{ u64 ea = %s; c->reserve_addr = (u32)ea; c->reserve_val = rd64(ea); %s = c->reserve_val; }" % (ea, R(rd))
+        return "{ u64 ea = %s; c->reserve_addr = (u32)ea; c->reserve_ver = line_begin((u32)ea); c->reserve_val = rd64(ea); %s = c->reserve_val; }" % (ea, R(rd))
     if xo == 150:
         return "c->cr[0] = (ppu_stwcx(c, %s, (u32)%s) ? 2 : 0) | c->xer_so;" % (ea, R(rs))
     if xo == 214:

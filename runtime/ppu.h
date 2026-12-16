@@ -33,6 +33,7 @@ typedef struct PPUContext {
     u32 cia;              // last call/indirect site, for diagnostics
     u64 reserve_addr;     // lwarx/ldarx reservation
     u64 reserve_val;
+    u32 reserve_ver;      // version of the reserved 128-byte line, see line_ver
     void *thread;         // host thread object
 } PPUContext;
 
@@ -105,5 +106,21 @@ v128 vec_lvlx(u32 ea);
 v128 vec_lvrx(u32 ea);
 void vec_stvlx(u32 ea, v128 v);
 void vec_stvrx(u32 ea, v128 v);
+// Atomic operations of PPU and SPU act on whole 128-byte lines: a conditional store fails when anything in the line
+// changed, also next to the word itself (firmware queues read neighbouring fields between ldarx and stdcx).
+// Each line has a version (shared by lines with the same hash): odd while a writer is busy, +2 per atomic write.
+extern u32 line_ver[4096];
+#define LINE_VER(ea) (&line_ver[((u32)(ea) >> 7) & 4095])
+void line_wait(void);
+static inline u32 line_begin(u32 ea) {
+    u32 v;
+    while ((v = __atomic_load_n(LINE_VER(ea), __ATOMIC_ACQUIRE)) & 1) line_wait();
+    return v;
+}
+static inline int line_try(u32 ea, u32 v) {   // takes the line if its version is still v
+    return __atomic_compare_exchange_n(LINE_VER(ea), &v, v + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+static inline void line_take(u32 ea) { while (!line_try(ea, line_begin(ea))) line_wait(); }
+static inline void line_done(u32 ea) { __atomic_fetch_add(LINE_VER(ea), 1, __ATOMIC_SEQ_CST); }
 int  ppu_stwcx(PPUContext *c, u64 ea, u32 v);
 int  ppu_stdcx(PPUContext *c, u64 ea, u64 v);
