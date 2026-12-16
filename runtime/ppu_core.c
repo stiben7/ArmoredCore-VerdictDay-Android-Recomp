@@ -14,14 +14,23 @@ extern const u32 ppu_func_count;
 // HLE hook for imported functions / host-provided code (runtime/hle.c); returns 1 if handled.
 int hle_call(PPUContext *c, u32 addr) __attribute__((weak));
 
-static ppu_fn lookup(u32 addr) {
-    u32 lo = 0, hi = ppu_func_count;
+// recompiled system library (libspurs_jq), linked at a fixed address above the game
+extern const u32 ppu_jq_func_addr[];
+extern const ppu_fn ppu_jq_func_ptr[];
+extern const u32 ppu_jq_func_count;
+
+static ppu_fn find(const u32 *a, const ppu_fn *fn, u32 n, u32 addr) {
+    u32 lo = 0, hi = n;
     while (lo < hi) {
         u32 mid = (lo + hi) / 2;
-        if (ppu_func_addr[mid] < addr) lo = mid + 1;
+        if (a[mid] < addr) lo = mid + 1;
         else hi = mid;
     }
-    return lo < ppu_func_count && ppu_func_addr[lo] == addr ? ppu_func_ptr[lo] : NULL;
+    return lo < n && a[lo] == addr ? fn[lo] : NULL;
+}
+static ppu_fn lookup(u32 addr) {
+    ppu_fn f = find(ppu_func_addr, ppu_func_ptr, ppu_func_count, addr);
+    return f ? f : find(ppu_jq_func_addr, ppu_jq_func_ptr, ppu_jq_func_count, addr);
 }
 
 // Debug trace ("trace" in the ACVD_CTL file): unique indirect calls of one thread with object, its vtable and result.

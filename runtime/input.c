@@ -8,6 +8,7 @@
 //            after the first poll (headless testing).
 #include "input.h"
 #include "rt.h"
+#include "spu_rt.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,7 +55,7 @@ static uint16_t script_buttons(void) {
 }
 
 // ACVD_CTL=file: commands read from that file while running, then the file is removed. Words: button names (pressed one
-// after another, 150 ms each), "threads" (log every guest thread's call chain), "peek:ADDR" (log 64 bytes), "log:N".
+// after another, 150 ms each), "threads" (log every guest thread's call chain), "spu" (the same for SPU threads), "stacks" (host call stacks), "peek:ADDR" (log 64 bytes), "log:N".
 static void *ctl_main(void *path) {
     for (;;) {
         plat_usleep(100000);
@@ -67,6 +68,8 @@ static void *ctl_main(void *path) {
         buf[n] = 0;
         for (char *w = strtok(buf, " \r\n"); w; w = strtok(NULL, " \r\n")) {
             if (!strcmp(w, "threads")) thread_dump_all();
+            else if (!strcmp(w, "stacks")) plat_dump_stacks();
+            else if (!strcmp(w, "spu")) spu_dump_all("run");
             else if (!strcmp(w, "trace")) thread_trace_main(200, "run/trace.tsv");
             else if (!strncmp(w, "log:", 4)) g_log_level = atoi(w + 4);
             else if (!strncmp(w, "peek:", 5)) {

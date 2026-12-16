@@ -36,6 +36,7 @@ static __thread SPUThread *cur;
 #endif
 static SPUThread *T(SPUContext *s) { return (SPUThread *)s->thread; }
 
+static SPUThread *live[256];
 SPUThread *spu_thread_new(const char *name) {
     spu_rt_init();
     SPUThread *t = calloc(1, sizeof *t);
@@ -47,10 +48,41 @@ SPUThread *spu_thread_new(const char *name) {
     memset(t->ctx.ls, 0, LS_SIZE);
     t->ctx.thread = t;
     snprintf(t->name, sizeof t->name, "%s", name);
+    plat_mutex_lock(&rsv_lock);
+    for (int i = 0; i < 256; i++) if (!live[i]) { live[i] = t; break; }
+    plat_mutex_unlock(&rsv_lock);
     return t;
 }
 
+// Debugging: what every running SPU thread is doing (call chain, last DMA), and its local store in dir/ls_<name>.bin
+void spu_dump_all(const char *dir) {
+    plat_mutex_lock(&rsv_lock);
+    for (int i = 0; i < 256; i++) {
+        SPUThread *t = live[i];
+        if (!t || t->done) continue;
+        char b[400], path[256];
+        int n = 0;
+        u32 sp = t->ctx.r[1].u32[3] & 0x3FFF0;
+        b[0] = 0;
+        for (int k = 0; k < 24 && n < 380 && sp >= 0x1000; k++) {
+            u32 next = ls_rd32(&t->ctx, sp) & 0x3FFF0;
+            if (next <= sp) break;
+            n += snprintf(b + n, sizeof b - n, " %x", ls_rd32(&t->ctx, next + 16));
+            sp = next;
+        }
+        LOGW("[spudump] %s (%s) lr 0x%x sp 0x%x, %u DMA commands, last 0x%x lsa 0x%x ea 0x%x size 0x%x; calls:%s", t->name, t->img->name,
+             t->ctx.r[0].u32[3], t->ctx.r[1].u32[3], t->mfc_count, t->mfc_last, t->mfc_lsa, t->mfc_eal, t->mfc_size, b);
+        snprintf(path, sizeof path, "%s/ls_%s.bin", dir, t->name);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(t->ctx.ls, 1, LS_SIZE, f); fwrite(t->ctx.r, 16, 128, f); fclose(f); }   // then r0..r127, host order
+    }
+    plat_mutex_unlock(&rsv_lock);
+}
+
 void spu_thread_free(SPUThread *t) {
+    plat_mutex_lock(&rsv_lock);
+    for (int i = 0; i < 256; i++) if (live[i] == t) live[i] = NULL;
+    plat_mutex_unlock(&rsv_lock);
 #ifdef _WIN32
     _aligned_free(t->ctx.ls);
 #else
@@ -81,6 +113,14 @@ int spu_load_elf(SPUThread *t, u32 ea, u32 *entry) {
     if (!t->img) { LOGE("[spu] %s: ELF at 0x%x (entry 0x%x) matches no compiled image", t->name, ea, *entry); return -1; }
     LOGI("[spu] %s: loaded image %s from 0x%x, entry 0x%x", t->name, t->img->name, ea, *entry);
     return 0;
+}
+
+int spu_find_image(SPUThread *t, u32 ls) {
+    for (int i = 0; i < spu_image_count; i++) {
+        const SPUImage *im = &spu_images[i];
+        if (im->lo == ls && im->hi - im->lo >= 256 && !memcmp(t->ctx.ls + ls, im->text, 256)) { t->img = im; return 0; }
+    }
+    return -1;
 }
 
 _Noreturn void spu_thread_exit(SPUThread *t) {
@@ -127,7 +167,7 @@ void spu_run(SPUThread *t, u32 pc) {
         im->fn(&t->ctx);
         if (t->done) break;
         u32 to = t->ctx.pc & 0x3FFFC;
-        if (t->syscall_addr && to == t->syscall_addr && t->on_syscall) {
+        if (t->on_syscall && (t->kernel ? to < 0xA00 : to == t->syscall_addr)) {
             if (t->on_syscall(t)) break;
             t->ctx.pc = t->ctx.r[0].u32[3] & 0x3FFFC;
             continue;
@@ -139,6 +179,9 @@ void spu_run(SPUThread *t, u32 pc) {
         if ((m = find_module(t, to, &mb)) && (m != im || mb != t->ctx.base)) { im = m; t->ctx.base = mb; t->ctx.pc = to; continue; }
         LOGE("[spu] %s (%s): branch to 0x%05x, which is not a known entry point (lr 0x%x)", t->name, im->name, to,
              t->ctx.r[0].u32[3]);
+        const char *dump = getenv("ACVD_SPU_DUMP");
+        FILE *f = dump ? fopen(dump, "wb") : NULL;
+        if (f) { fwrite(t->ctx.ls, 1, LS_SIZE, f); fwrite(t->ctx.r, 16, 128, f); fclose(f); }
         rt_fatal("SPU control flow left the compiled image");
     }
 }
@@ -172,6 +215,9 @@ static void dma_list(SPUThread *t, int get) {
 
 void spu_line_lock(void) { plat_mutex_lock(&rsv_lock); }
 void spu_line_unlock(void) { plat_mutex_unlock(&rsv_lock); }
+
+u32 spu_watch_line;
+void (*spu_watch_cb)(void);
 
 static int spu_trace = -1;
 static void getllar(SPUThread *t) {
@@ -220,6 +266,7 @@ static void putllc(SPUThread *t) {
     }
     t->rsv_addr = 0;
     t->atomic_stat = ok ? 0 : 1;   // MFC_PUTLLC_SUCCESS / FAILURE
+    if (ok && ea == spu_watch_line && spu_watch_cb) spu_watch_cb();
     if (spu_trace) {
         const u8 *o = t->rsv_data, *n = t->ctx.ls + lsa;
         char buf[1024]; int k = 0;
@@ -245,6 +292,8 @@ static void putlluc(SPUThread *t, int q) {
 
 static void mfc_cmd(SPUThread *t, u32 cmd) {
     u32 ea = t->mfc_eal;
+    t->mfc_count++;
+    t->mfc_last = cmd;
     if (spu_trace < 0) spu_trace = getenv("ACVD_SPU_TRACE") != NULL;
     if (spu_trace) LOGE("[mfc] %s cmd 0x%02x lsa 0x%05x ea 0x%08x size 0x%x tag %u (pc 0x%x)", t->name, cmd, t->mfc_lsa, ea,
                         t->mfc_size, t->mfc_tag, t->ctx.pc);
@@ -269,6 +318,12 @@ static void mfc_cmd(SPUThread *t, u32 cmd) {
 
 // ---------------------------------------------------------------- channels
 static void send_event(SPUThread *t, u32 v) {
+    if (v >> 24 == 128 || v >> 24 == 192) {   // sys_event_flag_set_bit (192: without an answer); the mailbox holds the id
+        s32 er = evflag_set(t->out_mbox, 1ull << (v & 63));
+        if (er) LOGW("[spu] %s: set bit %u of unknown event flag 0x%x", t->name, v & 0xFFFFFF, t->out_mbox);
+        if (v >> 24 == 128 && t->in_mbox_n < 4) t->in_mbox[t->in_mbox_n++] = (u32)er;
+        return;
+    }
     u32 port = v >> 24, q = port < 64 ? port_queue[port] : 0;
     u32 rc;
     if (!q) {

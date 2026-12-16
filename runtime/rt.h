@@ -62,6 +62,7 @@ s32 lwcond_wait(u32 lc, u64 timeout);
 s32 lwcond_signal(u32 lc, int all);
 u32 equeue_create_host(u32 size, u64 key);
 u32 equeue_find_key(u64 key);
+s32 evflag_set(u32 id, u64 bits);
 s32 equeue_send(u32 qid, u64 src, u64 d1, u64 d2, u64 d3);
 u32 lv2_mem_create(u32 size);
 
@@ -73,6 +74,7 @@ void gfree(u32 addr);
 void hle_init(void);
 void spurs_register(void);   // spurs.c
 void audio_register(void);      // audio.c
+void movie_register(void);      // movie.c
 void savedata_register(void);   // savedata.c
 void spu_rt_init(void);      // spu_rt.c
 int  hle_resolve_imports(void);

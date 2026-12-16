@@ -11,7 +11,7 @@ J=${J:-$(nproc)}
 CFLAGS="--target=aarch64-linux-android30 -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off -w -Iruntime -I$GEN"
 mkdir -p build/obj
 export CC CFLAGS
-ls "$GEN"/ppu_*.c "$GEN"/spu/*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/obj/$(basename {} .c).o; if [ ! -f "$o" ] || [ {} -nt "$o" ]; then "$CC" $CFLAGS -c {} -o "$o" && echo "  $o"; fi'
+ls "$GEN"/ppu_*.c "$GEN"/spu/*.c runtime/*.c | xargs -P "$J" -I{} sh -c 'o=build/obj/$(basename {} .c).o; dep=runtime/ppu.h; case {} in */ppu_*) ;; */spu/*) dep=runtime/spu.h;; *) dep="runtime/rt.h runtime/spu_rt.h runtime/spu.h runtime/rsx.h runtime/rsx_shader.h runtime/gl_api.h runtime/input.h runtime/platform.h";; esac; stale=0; for d in {} $dep; do [ $d -nt "$o" ] && stale=1; done; if [ ! -f "$o" ] || [ $stale = 1 ]; then "$CC" $CFLAGS -c {} -o "$o" && echo "  $o"; fi'
 rm -f "$OUT"
 "$AR" rcs "$OUT" $(ls build/obj/*.o | grep -v '/main.o$')
 ls -la "$OUT"

@@ -6,7 +6,7 @@
 plat_mutex klock;
 static int kinit;
 
-typedef enum { O_FREE, O_MUTEX, O_COND, O_SEMA, O_RWLOCK, O_EQUEUE, O_EPORT, O_LWMUTEX, O_LWCOND, O_MEM } OType;
+typedef enum { O_FREE, O_MUTEX, O_COND, O_SEMA, O_RWLOCK, O_EQUEUE, O_EPORT, O_LWMUTEX, O_LWCOND, O_MEM, O_EVFLAG } OType;
 
 typedef struct Event { u64 src, d1, d2, d3; } Event;
 
@@ -34,6 +34,8 @@ typedef struct KObj {
     u32 queue_id;
     // mmapper memory
     u32 size;
+    // event flag
+    u64 pattern;
 } KObj;
 
 #define MAX_OBJ 4096
@@ -248,6 +250,40 @@ static s32 equeue_push(KObj *q, u64 src, u64 d1, u64 d2, u64 d3) {
     plat_cond_signal(&q->cv);
     return CELL_OK;
 }
+// event flag: mode bits 0-3 = AND (1) / OR (2), 0x10 = clear the bits waited for, 0x20 = clear all
+static int evflag_test(KObj *o, u64 bits, u32 mode, u64 *got) {
+    if ((mode & 0xF) == 1 ? (o->pattern & bits) != bits : !(o->pattern & bits)) return 0;
+    *got = o->pattern;
+    if ((mode & ~0xFu) == 0x10) o->pattern &= ~bits;
+    else if ((mode & ~0xFu) == 0x20) o->pattern = 0;
+    return 1;
+}
+static s32 evflag_wait(u32 id, u64 bits, u32 mode, u32 result, u64 timeout, int block) {
+    u64 got = 0, dl = plat_usec() + timeout;
+    s32 r = CELL_OK;
+    plat_mutex_lock(&klock);
+    KObj *o = obj_get(id, O_EVFLAG);
+    if (!o) r = CELL_ESRCH;
+    else {
+        o->waiters++;
+        while (!evflag_test(o, bits, mode, &got)) {
+            if (!block) { r = CELL_EBUSY; break; }
+            if (kwait(o, timeout, dl)) { r = CELL_ETIMEDOUT; got = o->pattern; break; }
+        }
+        o->waiters--;
+    }
+    plat_mutex_unlock(&klock);
+    if (result) wr64(result, got);
+    return r;
+}
+s32 evflag_set(u32 id, u64 bits) {   // also from SPU threads (sys_event_flag_set_bit)
+    plat_mutex_lock(&klock);
+    KObj *o = obj_get(id, O_EVFLAG);
+    if (o) { o->pattern |= bits; plat_cond_broadcast(&o->cv); }
+    plat_mutex_unlock(&klock);
+    return o ? CELL_OK : CELL_ESRCH;
+}
+
 s32 equeue_send(u32 qid, u64 src, u64 d1, u64 d2, u64 d3) {  // for HLE producers (sysutil, audio, spu)
     plat_mutex_lock(&klock);
     KObj *q = obj_get(qid, O_EQUEUE);
@@ -323,6 +359,21 @@ void ppu_syscall(PPUContext *c) {
     case 47: break;
     case 48: if (ARG32(1)) wr32(ARG32(1), 1001); break;
     // ---- semaphore
+    // ---- event flags
+    case 82: {   // (id*, attr, initial pattern)
+        plat_mutex_lock(&klock);
+        u32 id = obj_new(O_EVFLAG);
+        obj_get(id, O_EVFLAG)->pattern = ARG(2);
+        plat_mutex_unlock(&klock);
+        wr32(ARG32(0), id);
+        break;
+    }
+    case 83: plat_mutex_lock(&klock); { KObj *o = obj_get(ARG32(0), O_EVFLAG); if (!o) r = CELL_ESRCH; else if (o->waiters) r = CELL_EBUSY; else obj_del(ARG32(0)); } plat_mutex_unlock(&klock); break;
+    case 85: r = evflag_wait(ARG32(0), ARG(1), ARG32(2), ARG32(3), ARG(4), 1); break;
+    case 86: r = evflag_wait(ARG32(0), ARG(1), ARG32(2), ARG32(3), 0, 0); break;
+    case 87: r = evflag_set(ARG32(0), ARG(1)); break;
+    case 118: plat_mutex_lock(&klock); { KObj *o = obj_get(ARG32(0), O_EVFLAG); if (o) o->pattern &= ARG(1); else r = CELL_ESRCH; } plat_mutex_unlock(&klock); break;
+    case 139: plat_mutex_lock(&klock); { KObj *o = obj_get(ARG32(0), O_EVFLAG); if (o) wr64(ARG32(1), o->pattern); else r = CELL_ESRCH; } plat_mutex_unlock(&klock); break;
     case 90: {
         plat_mutex_lock(&klock);
         u32 id = obj_new(O_SEMA);

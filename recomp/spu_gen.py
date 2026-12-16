@@ -357,11 +357,25 @@ class Image:
         return struct.unpack_from(">I", b, va - lo)[0]
 
 
-def gen_image(name, path):
+def external_targets(path):
+    """Branch targets outside the image itself (parts of one program linked separately call each other directly)."""
     img = Image(path)
     lo, hi, _ = img.text
-    labels = {img.entry}
-    entries = {img.entry}
+    out = set()
+    for a in range(lo, hi, 4):
+        w = img.word(a)
+        if decode(w) in ("br", "brsl", "brz", "brnz", "brhz", "brhnz"):
+            t = (a + F(w).si16 * 4) & 0x3FFFC
+            if not lo <= t < hi:
+                out.add(t)
+    return out
+
+
+def gen_image(name, path, extra=()):
+    img = Image(path)
+    lo, hi, _ = img.text
+    labels = {img.entry} | set(extra)
+    entries = {img.entry} | set(extra)
     insns = {}
     for a in range(lo, hi, 4):
         w = img.word(a)
@@ -386,6 +400,9 @@ def gen_image(name, path):
                 labels.add(a + 4); entries.add(a + 4)
         if op in ("bisl", "bisled"):
             labels.add(a + 4); entries.add(a + 4)
+        if name.startswith("j") and op == "bi" and f.ra:     # jump into an unrolled loop (memset / memcpy in SPURS jobs)
+            near = range(a + 4, min(a + 4 * 48, hi), 4)
+            labels.update(near); entries.update(near)
         if op == "ila" and lo <= f.i18 < hi and not f.i18 & 3:
             labels.add(f.i18); entries.add(f.i18)
     # code addresses stored as data (jump tables, function pointer tables)
@@ -394,6 +411,22 @@ def gen_image(name, path):
             v = struct.unpack_from(">I", b, o)[0]
             if lo <= v < hi and not v & 3 and insns.get(v, (0, None))[1] is not None:
                 labels.add(v); entries.add(v)
+    if name.startswith("j"):                # position-independent code: switch tables hold offsets from the table itself
+        for a, (w, op) in insns.items():
+            t = F(w).i18 if op == "ila" else 0
+            if not lo < t < hi or t & 3:
+                continue
+            found = []
+            for o in range(t, hi, 4):
+                v = (o and img.word(o))
+                v = t + (v - (1 << 32) if v >> 31 else v)
+                if not lo <= v < hi or v & 3 or insns[v][1] is None:
+                    break
+                found.append(v)
+            if len(found) >= 2:
+                labels.update(found); entries.update(found)
+    labels = {a for a in labels if lo <= a < hi}
+    entries = {a for a in entries if lo <= a < hi}
     out = ['#include "spu.h"', "", "void spu_img_%s(SPUContext *restrict s) {" % name,
            "  const u32 B = s->base;", "  u32 pc = s->pc;", "dispatch:", "  switch (pc - B) {"]
     for e in sorted(entries):
@@ -423,7 +456,13 @@ def main():
     table = []
     for arg in sys.argv[2:]:
         name, path = arg.split("=", 1)
-        src, st = gen_image(name, path)
+        extra = set()
+        if name.startswith("jq"):    # libspurs_jq's policy module and its start-up part
+            for other in sys.argv[2:]:
+                n, p = other.split("=", 1)
+                if n != name and n.startswith("jq"):
+                    extra |= external_targets(p)
+        src, st = gen_image(name, path, extra)
         open(os.path.join(outdir, "spu_%s.c" % name), "w", newline="\n").write(src)
         print("%s: %d insns, %d entries, %d undecoded, text 0x%x-0x%x entry 0x%x" % (name, st["insns"], st["entries"], st["undecoded"], st["lo"], st["hi"], st["entry"]))
         # image identity: text bytes for the runtime to match against local store contents

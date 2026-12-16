@@ -9,6 +9,17 @@ static s32 g_proc_prio = 1001;
 typedef struct { const char *module; u32 fnid; const char *name; } NidEntry;
 static const NidEntry nid_table[] = {
 #include "nids.inc"
+// used by libspurs_jq only
+{"cellSpurs", 0x1D2BCA4B, "cellSpursSendWorkloadSignal"}, {"cellSpurs", 0x4A5EAB63, "cellSpursWorkloadAttributeSetName"},
+{"cellSpurs", 0x57E4DEC3, "cellSpursRemoveWorkload"}, {"cellSpurs", 0x5FD43FE4, "cellSpursWaitForWorkloadShutdown"},
+{"cellSpurs", 0x7E4EA023, "cellSpursWakeUp"}, {"cellSpurs", 0x98D5B343, "cellSpursShutdownWorkload"},
+{"cellSpurs", 0xC0158D8B, "cellSpursAddWorkloadWithAttribute"}, {"cellSpurs", 0xD2E23FA9, "cellSpursSetExceptionEventHandler"},
+{"cellSpurs", 0xEFEB2679, "_cellSpursWorkloadAttributeInitialize"},
+{"sysPrxForUser", 0x04E83D2C, "_sys_strncmp"}, {"sysPrxForUser", 0x06574237, "_sys_snprintf"},
+{"sysPrxForUser", 0x1C9A942C, "sys_lwcond_destroy"}, {"sysPrxForUser", 0x2F85C0EF, "sys_lwmutex_create"},
+{"sysPrxForUser", 0x68B9B011, "_sys_memset"}, {"sysPrxForUser", 0x9F04F7AF, "_sys_printf"},
+{"sysPrxForUser", 0xC3476D0C, "sys_lwmutex_destroy"}, {"sysPrxForUser", 0xDA0EB71A, "sys_lwcond_create"},
+{"sysPrxForUser", 0xE75C40F2, "sys_process_get_paramsfo"},
 };
 
 // import index -> name
@@ -33,6 +44,17 @@ u32 hle_make_opd(u32 code, u32 toc) {
     return a;
 }
 
+// Exports of the recompiled system library: the game's imports of it point straight at its descriptors.
+static u32 lib_exp, lib_exp_end;
+static u32 lib_export(const char *mod, u32 fnid) {
+    for (u32 p = lib_exp; p < lib_exp_end; p += rd8(p) ? rd8(p) : 0x1C) {
+        u32 name = rd32(p + 0x10), nids = rd32(p + 0x14), addr = rd32(p + 0x18);
+        if (!name || strcmp(rdstr(name), mod)) continue;
+        for (u32 i = 0; i < rd16(p + 6); i++) if (rd32(nids + 4 * i) == fnid) return rd32(addr + 4 * i);
+    }
+    return 0;
+}
+
 static void load_imports(u32 stub_start, u32 stub_end) {
     for (u32 p = stub_start; p < stub_end;) {
         u32 sz = rd8(p);
@@ -42,7 +64,8 @@ static void load_imports(u32 stub_start, u32 stub_end) {
         for (u32 k = 0; k < nfunc; k++) {
             if (g_import_count >= MAX_IMPORTS) rt_fatal("too many imports");
             int i = g_import_count++;
-            u32 fnid = rd32(fnid_va + 4 * k);
+            u32 fnid = rd32(fnid_va + 4 * k), own = lib_export(mod, fnid);
+            if (own) { g_import_count--; wr32(stub_va + 4 * k, own); continue; }
             const char *nm = nid_name(mod, fnid);
             if (!nm) {
                 char *b = malloc(64);
@@ -64,6 +87,35 @@ static void load_imports(u32 stub_start, u32 stub_end) {
 }
 
 u32 g_entry_opd;
+
+// libspurs_jq (the SPURS job queue library) from the console firmware, decrypted and relocated by tools/prxinfo.py --elf;
+// its code is part of the recompiled game (gen/ppu_jq_*.c). Expected next to EBOOT.elf.
+static void load_lib(const char *eboot) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s", eboot);
+    char *sl = strrchr(path, '/'), *bs = strrchr(path, '\\');
+    if (bs > sl) sl = bs;
+    snprintf(sl ? sl + 1 : path, sizeof path - (sl ? sl + 1 - path : 0), "libspurs_jq.elf");
+    FILE *f = fopen(path, "rb");
+    if (!f) { LOGE("[loader] %s is missing: 3D scenes will not load (see README: firmware libraries)", path); return; }
+    u8 h[64], ph[112];
+    if (fread(h, 1, 64, f) != 64 || fread(ph, 1, 112, f) != 112) rt_fatal("read %s", path);
+#define P32(o) (((u32)ph[o] << 24) | ((u32)ph[(o) + 1] << 16) | ((u32)ph[(o) + 2] << 8) | ph[(o) + 3])
+    u32 info = P32(24 + 4);                    // p_paddr: the module info
+    for (u32 o = 0; o < 112; o += 56) {
+        u32 off = P32(o + 12), va = P32(o + 20), fsz = P32(o + 36), msz = P32(o + 44);
+        mem_commit(va, msz);
+        fseek(f, off, SEEK_SET);
+        if (fread(G + va, 1, fsz, f) != fsz) rt_fatal("read %s", path);
+        memset(G + va + fsz, 0, msz - fsz);
+        LOGI("[loader] %s LOAD 0x%08x +0x%x", path, va, msz);
+    }
+#undef P32
+    fclose(f);
+    lib_exp = rd32(info + 36);
+    lib_exp_end = rd32(info + 40);
+    load_imports(rd32(info + 44), rd32(info + 48));
+}
 
 void load_elf(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -115,6 +167,7 @@ void load_elf(const char *path) {
     LOGI("[loader] sdk 0x%x prio %d stack 0x%x malloc page 0x%x tls 0x%x/%x/%x", g_proc_sdk_version, g_proc_prio,
          g_proc_stacksize, g_proc_malloc_pagesize, g_tls_image, g_tls_filesz, g_tls_memsz);
     mem_commit(HLE_OPD_BASE, 0x20000);
+    load_lib(path);
     if (prx_param) load_imports(rd32(prx_param + 24), rd32(prx_param + 28));
     g_entry_opd = (u32)entry;
 }

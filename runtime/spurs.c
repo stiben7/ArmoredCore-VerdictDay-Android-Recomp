@@ -30,11 +30,11 @@ static plat_cond cv;         // any task / event flag / exit code change
 
 // ---------------------------------------------------------------- tasks
 typedef struct Task {
+    struct Taskset *ts;
     u32 taskset, id;
     u32 elf, exit_container;
     u8 args[16];
     SPUThread *spu;
-    plat_thread th;
     int started, finished, signal;
     u32 exit_code;
     u64 t_create;
@@ -43,7 +43,7 @@ typedef struct Task {
 typedef struct Taskset {
     u32 addr, spurs, wid;      // wid: SPURS workload id, 0..31
     u64 args;
-    int shutdown;
+    int shutdown, live;
     Task *task[MAX_TASKS];
     struct Taskset *next;
 } Taskset;
@@ -57,6 +57,229 @@ static Taskset *ts_find(u32 addr) {
 static u32 ts_by_wid(u32 spurs, u32 wid) {
     for (Taskset *t = tasksets; t; t = t->next) if (t->addr && t->spurs == spurs && t->wid == wid) return t->addr;
     return 0;
+}
+
+// ---------------------------------------------------------------- workloads (policy modules other than tasksets)
+// The job queue library adds a workload whose SPU side is its own policy module. One host thread stands for one SPU
+// that the SPURS kernel gives to that workload: it waits until the workload asks for SPUs (ready count or signal in the
+// first line of CellSpurs), enters the module at LS 0xA00 and gets control back when the module exits or polls.
+#define KERNEL_EXIT 0x808
+#define KERNEL_SELECT 0x290
+#define WKL_SPUS 4               // host threads per workload at most
+
+typedef struct Workload {
+    u32 spurs, wid, pm, size, max;
+    u64 data;
+    int used, shutdown, live, running;
+} Workload;
+static Workload wkl[16];
+
+static u32 wids_used(u32 spurs) {
+    u32 used = 0;
+    for (Taskset *o = tasksets; o; o = o->next) if (o->addr && !o->shutdown && o->spurs == spurs) used |= 1u << o->wid;
+    for (int i = 0; i < 16; i++) if (wkl[i].used && wkl[i].spurs == spurs) used |= 1u << wkl[i].wid;
+    return used;
+}
+
+static void wkl_wake(void) {
+    plat_mutex_lock(&lk);
+    plat_cond_broadcast(&cv);
+    plat_mutex_unlock(&lk);
+}
+
+// does the workload want (another) SPU? `mine`: SPUs of the caller already counted in the contention
+static u32 wkl_status(Workload *w, u32 mine, int take) {
+    u32 s = w->spurs, st = 0, ready = __atomic_load_n(G + s + w->wid, __ATOMIC_SEQ_CST);
+    u32 cont = __atomic_load_n(G + s + 0x20 + w->wid, __ATOMIC_SEQ_CST) - mine;
+    u16 *sig = (u16 *)(G + s + 0x70), bit = __builtin_bswap16(0x8000 >> w->wid);
+    if (ready > cont) st |= 1;
+    if ((take ? __atomic_fetch_and(sig, (u16)~bit, __ATOMIC_SEQ_CST) : __atomic_load_n(sig, __ATOMIC_SEQ_CST)) & bit) st |= 2;
+    return st;
+}
+
+static int wkl_syscall(SPUThread *s) {
+    Workload *w = s->owner;
+    SPUContext *x = &s->ctx;
+    u32 to = x->pc & 0x3FFFC;
+    if (to == KERNEL_EXIT) return 1;
+    if (to == KERNEL_SELECT) {           // cellSpursModulePollStatus: which workload should this SPU run?
+        u32 st = wkl_status(w, 1, 1);
+        x->r[3].u64[1] = st ? (u64)w->wid << 32 | st : 32ull << 32;
+        x->r[3].u64[0] = 0;
+        return 0;
+    }
+    LOGE("[spurs] %s: kernel call at LS 0x%x (r3 0x%x, r4 0x%x, lr 0x%x) not supported", s->name, to, x->r[3].u32[3],
+         x->r[4].u32[3], x->r[0].u32[3]);
+    x->r[3] = v_pref(0);
+    return 0;
+}
+static int wkl_stop(SPUThread *s, u32 code) {
+    LOGE("[spurs] %s: stop 0x%x at LS 0x%x", s->name, code, s->ctx.pc - 4);
+    return 1;
+}
+
+typedef struct { Workload *w; u32 spu; } WklArg;
+static void *wkl_main(void *arg) {
+    WklArg a = *(WklArg *)arg;
+    free(arg);
+    Workload *w = a.w;
+    char name[48];
+    snprintf(name, sizeof name, "wkl%u.%u", w->wid, a.spu);
+    SPUThread *s = spu_thread_new(name);
+    s->owner = w;
+    s->kernel = 1;
+    s->on_syscall = wkl_syscall;
+    s->on_stop = wkl_stop;
+    SPUContext *x = &s->ctx;
+    u8 *ls = x->ls;
+    memcpy(ls + 0xA00, G + w->pm, w->size);
+    if (spu_find_image(s, 0xA00)) rt_fatal("SPURS policy module at 0x%x has no compiled image", w->pm);
+    // SpursKernelContext at 0x100
+    ls_wr32(x, 0x1C4, w->spurs);
+    ls_wr32(x, 0x1C8, a.spu);
+    ls_wr32(x, 0x1CC, 31);               // dmaTagId
+    ls_wr32(x, 0x1D4, w->pm);            // wklCurrentAddr
+    ls_wr32(x, 0x1D8, w->wid);           // wklCurrentUniqueId
+    ls_wr32(x, 0x1DC, w->wid);
+    ls_wr32(x, 0x1E0, KERNEL_EXIT);
+    ls_wr32(x, 0x1E4, KERNEL_SELECT);
+    ls_wr32(x, 0x1F0, 0xF0020000);
+    ls_wr32(x, 0x200, 0x20000);
+    ls_wr32(x, 0x280, 0x423A3A02); ls_wr32(x, 0x284, 0x43F43A82); ls_wr32(x, 0x288, 0x43F26502); ls_wr32(x, 0x28C, 0x420EB382);
+    while (!w->shutdown) {
+        plat_mutex_lock(&lk);
+        u32 st = wkl_status(w, 0, 1);
+        if (!st) {
+            plat_cond_timedwait(&cv, &lk, 1000);
+            plat_mutex_unlock(&lk);
+            continue;
+        }
+        __atomic_fetch_add(G + w->spurs + 0x20 + w->wid, 1, __ATOMIC_SEQ_CST);   // wklCurrentContention
+        w->running++;
+        plat_mutex_unlock(&lk);
+        ls[0x180 + w->wid] = 1;          // wklLocContention
+        memcpy(ls + 0x100, G + w->spurs, 128);
+        memcpy(ls + 0x3FFE0, G + w->spurs + 0xB00 + 32 * w->wid, 32);
+        memset(x->r, 0, sizeof x->r);
+        x->r[0] = v_pref(KERNEL_EXIT);
+        x->r[1] = v_pref(0x3FFB0);
+        x->r[3] = v_pref(0x100);
+        x->r[4].u64[1] = w->data;
+        x->r[5] = v_pref(st);
+        x->status = 0;
+        s->done = 0;
+        spu_run(s, 0xA00);
+        plat_mutex_lock(&lk);
+        ls[0x180 + w->wid] = 0;
+        __atomic_fetch_sub(G + w->spurs + 0x20 + w->wid, 1, __ATOMIC_SEQ_CST);
+        w->running--;
+        plat_mutex_unlock(&lk);
+        if (x->status) { LOGE("[spurs] %s: policy module failed (status 0x%x)", name, x->status); break; }
+    }
+    spu_thread_free(s);
+    plat_mutex_lock(&lk);
+    w->live--;
+    plat_cond_broadcast(&cv);
+    plat_mutex_unlock(&lk);
+    return NULL;
+}
+
+static Workload *wkl_find(u32 spurs, u32 wid) {
+    for (int i = 0; i < 16; i++) if (wkl[i].used && wkl[i].spurs == spurs && wkl[i].wid == wid) return &wkl[i];
+    return NULL;
+}
+#define PM_ERR(n) (0x80410800u | (n))      // CELL_SPURS_POLICY_MODULE_ERROR_*
+
+H(_cellSpursWorkloadAttributeInitialize) {   // (attr, revision, sdk, pm, size, u64 data, priority*, minContention, [stack] maxContention)
+    u32 a = ARG32(0);
+    if (!a || !ARG32(3)) { RET(PM_ERR(E_NULL)); return; }
+    memset(G + a, 0, 512);
+    wr32(a + 0, ARG32(1));
+    wr32(a + 4, ARG32(2));
+    wr32(a + 8, ARG32(3));
+    wr32(a + 0xC, ARG32(4));
+    wr64(a + 0x10, ARG(5));
+    memcpy(G + a + 0x18, G + ARG32(6), 8);
+    wr32(a + 0x20, ARG32(7));
+    wr32(a + 0x24, rd32((u32)c->r[1] + 0x74));
+    OK();
+}
+H(cellSpursWorkloadAttributeSetName) { wr32(ARG32(0) + 0x28, ARG32(1)); wr32(ARG32(0) + 0x2C, ARG32(2)); OK(); }
+H(cellSpursAddWorkloadWithAttribute) {       // (spurs, wid*, attr)
+    u32 s = ARG32(0), a = ARG32(2);
+    plat_mutex_lock(&lk);
+    u32 used = wids_used(s);
+    int wid = 15, i = 0;
+    while (wid >= 0 && used >> wid & 1) wid--;
+    while (i < 16 && (wkl[i].used || wkl[i].live)) i++;
+    if (wid < 0 || i == 16) { plat_mutex_unlock(&lk); RET(PM_ERR(E_AGAIN)); return; }
+    Workload *w = &wkl[i];
+    memset(w, 0, sizeof *w);
+    w->used = 1;
+    w->spurs = s; w->wid = (u32)wid; w->pm = rd32(a + 8); w->size = rd32(a + 0xC); w->data = rd64(a + 0x10); w->max = rd32(a + 0x24);
+    u32 in = s + 0xB00 + 32 * wid;
+    wr64(in, w->pm); wr64(in + 8, w->data); wr32(in + 16, w->size); wr32(in + 20, (u32)wid << 24); memcpy(G + in + 24, G + a + 0x18, 8);
+    G[s + wid] = G[s + 0x10 + wid] = G[s + 0x20 + wid] = G[s + 0x30 + wid] = 0;
+    G[s + 0x40 + wid] = (u8)rd32(a + 0x20);
+    G[s + 0x50 + wid] = (u8)(w->max > 8 ? 8 : w->max);
+    G[s + 0x80 + wid] = 2;                   // SPURS_WKL_STATE_RUNNABLE
+    __atomic_fetch_or((u32 *)(G + s + 0xB0), __builtin_bswap32(0x80000000u >> wid), __ATOMIC_SEQ_CST);
+    u32 n = w->max < WKL_SPUS ? w->max : WKL_SPUS;
+    w->live = (int)n;
+    plat_mutex_unlock(&lk);
+    LOGI("[spurs] workload %d: policy module 0x%x+0x%x, data 0x%llx, contention %u..%u, priorities %016llx, \"%s\"", wid, w->pm, w->size,
+         (unsigned long long)w->data, rd32(a + 0x20), w->max, (unsigned long long)rd64(a + 0x18), rd32(a + 0x2C) ? rdstr(rd32(a + 0x2C)) : "");
+    if (ARG32(1)) wr32(ARG32(1), (u32)wid);
+    spu_watch_line = s;
+    spu_watch_cb = wkl_wake;
+    for (u32 k = 0; k < n; k++) {
+        WklArg *p = malloc(sizeof *p);
+        p->w = w; p->spu = k;
+        plat_thread th;
+        if (plat_thread_create(&th, wkl_main, p, 4 << 20)) rt_fatal("cannot start SPU thread");
+        plat_thread_detach(th);
+    }
+    OK();
+}
+H(cellSpursSendWorkloadSignal) {
+    if (!wkl_find(ARG32(0), ARG32(1))) { RET(PM_ERR(E_SRCH)); return; }
+    __atomic_fetch_or((u16 *)(G + ARG32(0) + 0x70), __builtin_bswap16(0x8000 >> ARG32(1)), __ATOMIC_SEQ_CST);
+    wkl_wake();
+    OK();
+}
+H(cellSpursWakeUp) { wkl_wake(); OK(); }
+H(cellSpursShutdownWorkload) {
+    Workload *w = wkl_find(ARG32(0), ARG32(1));
+    if (!w) { RET(PM_ERR(E_SRCH)); return; }
+    w->shutdown = 1;
+    wkl_wake();
+    OK();
+}
+H(cellSpursWaitForWorkloadShutdown) {
+    Workload *w = wkl_find(ARG32(0), ARG32(1));
+    if (!w) { RET(PM_ERR(E_SRCH)); return; }
+    plat_mutex_lock(&lk);
+    while (w->live) plat_cond_timedwait(&cv, &lk, 10000);
+    plat_mutex_unlock(&lk);
+    OK();
+}
+H(cellSpursRemoveWorkload) {
+    Workload *w = wkl_find(ARG32(0), ARG32(1));
+    if (!w) { RET(PM_ERR(E_SRCH)); return; }
+    G[w->spurs + 0x80 + w->wid] = 0;
+    __atomic_fetch_and((u32 *)(G + w->spurs + 0xB0), ~__builtin_bswap32(0x80000000u >> w->wid), __ATOMIC_SEQ_CST);
+    w->used = 0;
+    OK();
+}
+H(cellSpursSetExceptionEventHandler) { OK(); }
+
+static void spurs_setup(u32 s, u32 spus, int two) {   // the fields of CellSpurs that SPU code and libraries read
+    memset(G + s, 0, two ? 0x2000 : 0x1000);
+    wr32(s + 0x60, 0xFFFFFFFF); wr32(s + 0x64, 0xFFFFFFFF); wr32(s + 0x68, 0xFFFFFFFF); wr32(s + 0x6C, 0xFFFFFFFF);   // workload flag
+    G[s + 0x76] = (u8)spus;
+    G[s + 0x77] = 0xFF;                      // no workload flag receiver
+    wr32(s + 0xDA0, 1);
+    wr32(s + 0xDA4, 0x330000);
 }
 
 static void bit_set(u32 addr, u32 id, int on) {   // 128-bit big-endian task bitsets in CellSpursTaskset
@@ -120,9 +343,15 @@ static void *task_main(void *arg) {
         plat_mutex_lock(&lk);
         t->finished = 1;
         bit_set(t->taskset + 0x30, t->id, 0);
-        plat_cond_broadcast(&cv);
         plat_mutex_unlock(&lk);
     }
+    spu_thread_free(s);
+    plat_mutex_lock(&lk);
+    t->ts->task[t->id] = NULL;   // the id can be used again; a join waits for this
+    t->ts->live--;
+    plat_cond_broadcast(&cv);
+    plat_mutex_unlock(&lk);
+    free(t);
     return NULL;
 }
 
@@ -134,8 +363,10 @@ static s32 task_create(u32 taskset, u32 id_out, u32 elf, u32 context, const u8 *
     plat_mutex_lock(&lk);
     u32 id = 0;
     while (id < MAX_TASKS && ts->task[id]) id++;
-    if (id == MAX_TASKS) { plat_mutex_unlock(&lk); return TASK_ERR(E_AGAIN); }
+    if (id == MAX_TASKS) { LOGW("[spurs] taskset 0x%x: all task slots in use", taskset); plat_mutex_unlock(&lk); return TASK_ERR(E_AGAIN); }
     Task *t = calloc(1, sizeof *t);
+    t->ts = ts;
+    ts->live++;
     t->taskset = taskset;
     t->id = id;
     t->elf = elf;
@@ -201,7 +432,9 @@ static s32 task_create(u32 taskset, u32 id_out, u32 elf, u32 context, const u8 *
     LOGI("[spurs] task %u created in taskset 0x%x: elf 0x%x (%s) arg %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
          id, taskset, elf, s->img->name, args16[0], args16[1], args16[2], args16[3], args16[4], args16[5], args16[6], args16[7],
          args16[8], args16[9], args16[10], args16[11], args16[12], args16[13], args16[14], args16[15]);
-    if (plat_thread_create(&t->th, task_main, t, 4 << 20)) rt_fatal("cannot start SPU task thread");
+    plat_thread th;              // from here on t belongs to the new thread
+    if (plat_thread_create(&th, task_main, t, 4 << 20)) rt_fatal("cannot start SPU task thread");
+    plat_thread_detach(th);
     return CELL_OK;
 }
 
@@ -223,11 +456,12 @@ H(cellSpursAttributeSetSpuThreadGroupType) { OK(); }
 H(cellSpursAttributeEnableSystemWorkload) { OK(); }
 H(cellSpursAttributeSetMemoryContainerForSpuThread) { OK(); }
 H(cellSpursInitializeWithAttribute) {
+    spurs_setup(ARG32(0), rd32(ARG32(1) + 8), 0);
     LOGI("[spurs] instance at 0x%x (%u SPUs)", ARG32(0), rd32(ARG32(1) + 8));
     OK();
 }
 H(cellSpursInitializeWithAttribute2) { cellSpursInitializeWithAttribute(c); }
-H(cellSpursInitialize) { LOGI("[spurs] instance at 0x%x (%u SPUs)", ARG32(0), ARG32(1)); OK(); }
+H(cellSpursInitialize) { spurs_setup(ARG32(0), ARG32(1), 0); LOGI("[spurs] instance at 0x%x (%u SPUs)", ARG32(0), ARG32(1)); OK(); }
 H(cellSpursFinalize) { OK(); }
 H(cellSpursGetNumSpuThread) { if (ARG32(1)) wr32(ARG32(1), 6); OK(); }
 H(cellSpursGetSpuThreadGroupId) { if (ARG32(1)) wr32(ARG32(1), 0x1000); OK(); }
@@ -346,19 +580,25 @@ static s32 taskset_create(u32 spurs, u32 ts, u64 args, u32 size, u32 name) {
     wr64(ts + 0x60, spurs);
     wr64(ts + 0x68, args);
     wr32(ts + 0x1890, size);
-    Taskset *t = calloc(1, sizeof *t);
+    plat_mutex_lock(&lk);
+    Taskset *t = ts_find(ts);                  // engines recreate a taskset in the same memory every frame
+    if (t && t->live) { t->addr = 0; t = NULL; }   // old tasks still running: they keep the old one
+    if (!t) {
+        for (t = tasksets; t && (t->addr || t->live); t = t->next) {}
+        if (!t) {
+            t = calloc(1, sizeof *t);
+            t->next = tasksets;
+            tasksets = t;
+        }
+    }
+    t->addr = 0;
+    u32 used = wids_used(spurs);
     t->addr = ts;
     t->spurs = spurs;
     t->args = args;
-    plat_mutex_lock(&lk);
-    Taskset *old = ts_find(ts);   // a taskset struct reused after shutdown
-    if (old) old->addr = 0;
-    u32 used = 0;
-    for (Taskset *o = tasksets; o; o = o->next) if (o->addr && !o->shutdown && o->spurs == spurs) used |= 1u << o->wid;
-    if (used != ~0u) t->wid = __builtin_ctz(~used);
+    t->shutdown = 0;
+    t->wid = used != ~0u ? __builtin_ctz(~used) : 0;
     wr32(ts + 0x74, t->wid);
-    t->next = tasksets;
-    tasksets = t;
     plat_mutex_unlock(&lk);
     static u64 last_create;
     u64 now = plat_usec();
@@ -383,8 +623,7 @@ H(cellSpursJoinTaskset) {
     if (!t) { OK(); return; }
     plat_mutex_lock(&lk);
     for (int i = 0; i < MAX_TASKS; i++) {
-        Task *k = t->task[i];
-        while (k && !k->finished) {
+        while (t->task[i]) {
             if (!plat_cond_timedwait(&cv, &lk, 2000000)) continue;
             LOGW("[spurs] join of taskset 0x%x still waiting for task %u", t->addr, i);
         }
@@ -604,5 +843,8 @@ void spurs_register(void) {
     D(cellSpursSendSignal);
     D(_cellSpursLFQueueInitialize); D(cellSpursLFQueueAttachLv2EventQueue); D(cellSpursLFQueueDetachLv2EventQueue);
     D(cellSpursLFQueueGetTasksetAddress); D(_cellSpursLFQueuePushBody);
+    D(_cellSpursWorkloadAttributeInitialize); D(cellSpursWorkloadAttributeSetName); D(cellSpursAddWorkloadWithAttribute);
+    D(cellSpursSendWorkloadSignal); D(cellSpursWakeUp); D(cellSpursShutdownWorkload); D(cellSpursWaitForWorkloadShutdown);
+    D(cellSpursRemoveWorkload); D(cellSpursSetExceptionEventHandler);
 #undef D
 }

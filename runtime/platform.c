@@ -30,6 +30,50 @@ int plat_thread_create(plat_thread *t, void *(*fn)(void *), void *arg, size_t st
     return *t ? 0 : -1;
 }
 void plat_thread_join(plat_thread t) { WaitForSingleObject(t, INFINITE); }
+void plat_thread_detach(plat_thread t) { CloseHandle(t); }
+#include <dbghelp.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+void plat_dump_stacks(void) {
+    static int ready;
+    HANDLE ps = GetCurrentProcess();
+    if (!ready) { SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS); SymInitialize(ps, NULL, TRUE); ready = 1; }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te = {sizeof te};
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!th) continue;
+        DWORD64 pcs[24];
+        int n = 0;
+        CONTEXT cx;
+        cx.ContextFlags = CONTEXT_FULL;
+        SuspendThread(th);   // only unwind while suspended: symbol lookup could need a lock the thread holds
+        if (GetThreadContext(th, &cx))
+            while (n < 24 && cx.Rip) {
+                pcs[n++] = cx.Rip;
+                DWORD64 base, est;
+                PVOID hd;
+                PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(cx.Rip, &base, NULL);
+                if (rf) RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, cx.Rip, rf, &cx, &hd, &est, NULL);
+                else { cx.Rip = *(DWORD64 *)cx.Rsp; cx.Rsp += 8; }
+            }
+        ResumeThread(th);
+        CloseHandle(th);
+        fprintf(stderr, "[stack] %lu:", te.th32ThreadID);
+        for (int i = 0; i < n; i++) {
+            char buf[sizeof(SYMBOL_INFO) + 128];
+            SYMBOL_INFO *si = (SYMBOL_INFO *)buf;
+            DWORD64 off = 0;
+            si->SizeOfStruct = sizeof *si;
+            si->MaxNameLen = 120;
+            if (SymFromAddr(ps, pcs[i], &off, si)) fprintf(stderr, " %s+%llx", si->Name, off);
+            else fprintf(stderr, " %llx", pcs[i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    CloseHandle(snap);
+}
 void plat_yield(void) { SwitchToThread(); }
 void plat_usleep(uint64_t usec) { Sleep((DWORD)((usec + 999) / 1000)); }
 uint64_t plat_usec(void) {
@@ -163,6 +207,8 @@ int plat_thread_create(plat_thread *t, void *(*fn)(void *), void *arg, size_t st
     return pthread_create(t, &a, fn, arg);
 }
 void plat_thread_join(plat_thread t) { pthread_join(t, NULL); }
+void plat_thread_detach(plat_thread t) { pthread_detach(t); }
+void plat_dump_stacks(void) {}
 void plat_yield(void) { sched_yield(); }
 void plat_usleep(uint64_t usec) { usleep(usec); }
 uint64_t plat_usec(void) {

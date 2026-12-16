@@ -142,6 +142,16 @@ H(sys_initialize_tls) {
     u32 t = tls_alloc_for_thread();
     c->r[13] = t + 0x7030;
 }
+H(_sys_memset) { u32 d = ARG32(0); memset(G + d, (int)ARG32(1), ARG32(2)); RET(d); }
+H(_sys_strncmp) { RET(strncmp((char *)G + ARG32(0), (char *)G + ARG32(1), ARG32(2))); }
+H(_sys_printf) { LOGW("[guest] %s", rdstr(ARG32(0))); OK(); }
+H(sys_process_get_paramsfo) {   // 64 bytes: 1, then the title id
+    u32 p = ARG32(0);
+    memset(G + p, 0, 64);
+    G[p] = 1;
+    memcpy(G + p + 1, "BLES01898", 9);
+    OK();
+}
 H(sys_lwmutex_create) { RET(lwmutex_create(ARG32(0), ARG32(1))); }
 H(sys_lwmutex_destroy) { RET(lwmutex_destroy(ARG32(0))); }
 H(sys_lwmutex_lock) { RET(lwmutex_lock(ARG32(0), ARG(1))); }
@@ -684,6 +694,7 @@ H(cellUserInfoGetStat) { u32 s = ARG32(1); memset(G + s, 0, 0x48); wr32(s, 1); m
 void hle_init(void) {
     plat_mutex_init(&su_lock);
 #define D(n) hle_def(#n, n)
+    D(_sys_memset); D(_sys_strncmp); D(_sys_printf); D(sys_process_get_paramsfo);
     D(sys_initialize_tls); D(sys_lwmutex_create); D(sys_lwmutex_destroy); D(sys_lwmutex_lock); D(sys_lwmutex_trylock);
     D(sys_lwmutex_unlock); D(sys_lwcond_create); D(sys_lwcond_destroy); D(sys_lwcond_wait); D(sys_lwcond_signal);
     D(sys_lwcond_signal_all); D(sys_ppu_thread_create); D(sys_ppu_thread_get_id); D(sys_ppu_thread_exit); D(sys_process_exit);
@@ -718,6 +729,7 @@ void hle_init(void) {
     spurs_register();
     savedata_register();
     audio_register();
+    movie_register();
     sfo_load();
     // imports first, in table order, so import i has code address HLE_CODE_BASE + 4*i
     for (int i = 0; i < g_import_count; i++) {

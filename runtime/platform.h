@@ -26,6 +26,8 @@ void plat_cond_signal(plat_cond *c);
 void plat_cond_broadcast(plat_cond *c);
 int  plat_thread_create(plat_thread *t, void *(*fn)(void *), void *arg, size_t stack);
 void plat_thread_join(plat_thread t);
+void plat_thread_detach(plat_thread t);
+void plat_dump_stacks(void);          // debugging: host call stacks of all threads to stderr (Windows only)
 void plat_yield(void);
 void plat_usleep(uint64_t usec);
 uint64_t plat_usec(void);           // monotonic microseconds

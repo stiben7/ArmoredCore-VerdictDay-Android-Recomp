@@ -350,7 +350,7 @@ def discover(img, extra_starts=()):
             continue
         for o in range(off, off + fsz - 8, 4):
             code, toc = struct.unpack_from(">II", img.raw, o)
-            if img.is_code(code) and not toc & 3 and img.off(toc) is not None:
+            if img.is_code(code) and not toc & 3 and (img.off(toc) is not None or toc == main_toc):
                 cand[toc] += 1
                 pairs.append((code, toc))
     tocs = {t for t, n in cand.items() if n >= 1000}
@@ -1137,7 +1137,7 @@ def gen_function(img, word, start, starts, toc, stats):
 def main():
     elf, outdir = sys.argv[1], sys.argv[2]
     extra = []
-    only = None
+    only = mod = None
     args = sys.argv[3:]
     while args:
         k = args.pop(0)
@@ -1146,6 +1146,8 @@ def main():
                 line = line.split("#")[0].strip()
                 if line:
                     extra.append(int(line, 16))
+        elif k == "--module":    # a second module (decrypted system library, see tools/prxinfo.py --elf)
+            mod = args.pop(0)
         elif k == "--only":
             only = [int(x, 16) for x in args.pop(0).split(",")]
     img = Image(elf)
@@ -1158,35 +1160,37 @@ def main():
     todo = sorted(starts) if only is None else only
     per_file = 1500
     files = []
-    hdr = '#include "ppu.h"\n#include "ppu_inline.h"\n#include "ppu_funcs.h"\n'
+    pre = "ppu" if mod is None else "ppu_" + mod
+    hdr = '#include "ppu.h"\n#include "ppu_inline.h"\n#include "%s_funcs.h"\n' % pre
     for fi in range(0, len(todo), per_file):
         chunk = todo[fi:fi + per_file]
-        name = "ppu_%03d.c" % (fi // per_file)
+        name = "%s_%03d.c" % (pre, fi // per_file)
         with open(os.path.join(outdir, name), "w", newline="\n") as f:
             f.write(hdr)
             for s in chunk:
                 f.write(gen_function(img, word, s, starts, opd.get(s, main_toc), stats))
                 f.write("\n\n")
         files.append(name)
-    with open(os.path.join(outdir, "ppu_funcs.h"), "w", newline="\n") as f:
+    with open(os.path.join(outdir, pre + "_funcs.h"), "w", newline="\n") as f:
         f.write("#pragma once\n")
         for s in sorted(starts):
             f.write("void f_%08x(PPUContext *restrict c);\n" % s)
-    with open(os.path.join(outdir, "ppu_table.c"), "w", newline="\n") as f:
-        f.write('#include "ppu.h"\n#include "ppu_funcs.h"\n')
-        f.write("const u32 ppu_func_addr[] = {\n")
+    with open(os.path.join(outdir, pre + "_table.c"), "w", newline="\n") as f:
+        f.write('#include "ppu.h"\n#include "%s_funcs.h"\n' % pre)
+        f.write("const u32 %s_func_addr[] = {\n" % pre)
         for s in todo:
             f.write("0x%x,\n" % s)
-        f.write("};\nconst ppu_fn ppu_func_ptr[] = {\n")
+        f.write("};\nconst ppu_fn %s_func_ptr[] = {\n" % pre)
         for s in todo:
             f.write("f_%08x,\n" % s)
-        f.write("};\nconst u32 ppu_func_count = %d;\n" % len(todo))
-        f.write("const u32 ppu_entry_opd = 0x%x;\n" % img.entry)
+        f.write("};\nconst u32 %s_func_count = %d;\n" % (pre, len(todo)))
+        if mod is None:
+            f.write("const u32 ppu_entry_opd = 0x%x;\n" % img.entry)
     uw = stats.pop("unimpl_words")
     print("%d files; %s" % (len(files), {k: v for k, v in stats.items()}))
     for (op, xo), n in sorted(uw.items(), key=lambda x: -x[1])[:40]:
         print("  unimpl op %d xo %d: %d" % (op, xo, n))
-    with open(os.path.join(outdir, "files.txt"), "w") as f:
+    with open(os.path.join(outdir, "files.txt" if mod is None else mod + "_files.txt"), "w") as f:
         f.write("\n".join(files) + "\n")
 
 
