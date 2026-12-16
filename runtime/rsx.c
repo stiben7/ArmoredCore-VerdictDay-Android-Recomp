@@ -37,6 +37,44 @@ static void add_range(u32 a) {
     cur.nranges++;
 }
 
+// ---------------------------------------------------------------- 2D engine
+// NV3062 surface2d (0x6000), NV308A image from command buffer (0xA000), NV3089 scaled image (0xC000)
+static u32 dma_loc(u32 dma) { return dma & 1; }   // 0xFEED0000 video memory, 0xFEED0001 main memory
+
+// cellGcmSetInlineTransfer: the engine uses it to patch fragment program constants
+static void inline_word(u32 i, u32 v) {
+    u32 fmt = rsx_reg[0x6300 >> 2], pt = rsx_reg[0xA304 >> 2], sz = rsx_reg[0xA308 >> 2];
+    u32 w = sz & 0xFFFF, h = sz >> 16;
+    static int warned;
+    if (fmt != 0xA && fmt != 0xB) { if (!warned++) LOGW("[rsx] inline transfer format 0x%x not supported", fmt); return; }
+    if (!w || i >= w * h) return;
+    u32 x = (pt & 0xFFFF) + i % w, y = (pt >> 16) + i / w;
+    wr32(rsx_ea(dma_loc(rsx_reg[0x6188 >> 2]), rsx_reg[0x630C >> 2]) + y * (rsx_reg[0x6304 >> 2] >> 16) + x * 4, v);
+}
+
+static void scaled_image(void) {
+    u32 sfmt = rsx_reg[0xC300 >> 2], dfmt = rsx_reg[0x6300 >> 2];
+    u32 clip_pt = rsx_reg[0xC308 >> 2], clip_sz = rsx_reg[0xC30C >> 2], out_pt = rsx_reg[0xC310 >> 2], out_sz = rsx_reg[0xC314 >> 2];
+    u32 du = rsx_reg[0xC318 >> 2], dv = rsx_reg[0xC31C >> 2], in_pt = rsx_reg[0xC40C >> 2];
+    static int warned;
+    u32 bpp = (sfmt == 3 || sfmt == 4) && dfmt == 0xA ? 4 : sfmt == 7 && dfmt == 4 ? 2 : 0;
+    if (!bpp || (rsx_reg[0xC198 >> 2] != 0x313371C3 && rsx_reg[0xC198 >> 2])) {
+        if (!warned++) LOGW("[rsx] image copy not supported: formats 0x%x -> 0x%x, surface 0x%x", sfmt, dfmt, rsx_reg[0xC198 >> 2]);
+        return;
+    }
+    // destination = out rectangle cut by the clip rectangle
+    s32 ox = (s16)out_pt, oy = (s16)(out_pt >> 16), cx = (s16)clip_pt, cy = (s16)(clip_pt >> 16);
+    s32 x0 = ox > cx ? ox : cx, y0 = oy > cy ? oy : cy;
+    s32 x1 = ox + (s32)(out_sz & 0xFFFF), y1 = oy + (s32)(out_sz >> 16);
+    if (x1 > cx + (s32)(clip_sz & 0xFFFF)) x1 = cx + (s32)(clip_sz & 0xFFFF);
+    if (y1 > cy + (s32)(clip_sz >> 16)) y1 = cy + (s32)(clip_sz >> 16);
+    if (x1 <= x0 || y1 <= y0) return;
+    RsxImg d = {dma_loc(rsx_reg[0x6188 >> 2]), rsx_reg[0x630C >> 2], rsx_reg[0x6304 >> 2] >> 16, x0, y0};
+    RsxImg s = {dma_loc(rsx_reg[0xC184 >> 2]), rsx_reg[0xC408 >> 2], rsx_reg[0xC404 >> 2] & 0xFFFF,
+                ((in_pt & 0xFFFF) >> 4) + (u32)(((u64)(x0 - ox) * du) >> 20), ((in_pt >> 16) >> 4) + (u32)(((u64)(y0 - oy) * dv) >> 20)};
+    if (gfx_on > 0) gfx_copy(&d, &s, x1 - x0, y1 - y0, bpp, du, dv);
+}
+
 // one method write; called by the FIFO thread for every data word of every packet
 void rsx_method(u32 m, u32 a) {
     if (gfx_on < 0) gfx_on = gfx_init() == 0;
@@ -91,7 +129,10 @@ void rsx_method(u32 m, u32 a) {
         n_clears++;
         if (gfx_on > 0) gfx_clear(a);
         break;
-    default: break;
+    case 0xC40C: scaled_image(); break;   // IN: last word of the packet starts the copy
+    default:
+        if (m >= 0xA400 && m < 0xC000) inline_word((m - 0xA400) >> 2, a);
+        break;
     }
 }
 

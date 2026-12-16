@@ -74,6 +74,9 @@ enum {
 // ---------------------------------------------------------------- backend interface (gfx_*.c)
 // All calls are made on the RSX thread. A backend that has no window (null) ignores them.
 int  gfx_init(void);                                   // 0 = ok, the backend is active
+// 2D engine copy (bpp 2 or 4; du/dv = source step per destination pixel, 12.20 fixed). ea = guest address, loc 0 = video memory.
+typedef struct { u32 loc, off, pitch, x, y; } RsxImg;
+void gfx_copy(const RsxImg *dst, const RsxImg *src, u32 w, u32 h, u32 bpp, u32 du, u32 dv);
 void gfx_clear(u32 mask);                              // CLEAR_SURFACE argument
 void gfx_draw(const RsxDraw *d);
 void gfx_flip(u32 buffer_offset, u32 pitch, u32 width, u32 height);   // display buffer in local memory

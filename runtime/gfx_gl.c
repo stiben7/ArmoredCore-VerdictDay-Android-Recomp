@@ -457,6 +457,7 @@ static void bind_texture(u32 u, float sc[4]) {
         if (!t) {
             t = lru;
             if (!t->tex) glGenTextures(1, &t->tex);
+            LOGI("[gfx] texture unit %u @0x%x (%s) fmt 0x%x %ux%u pitch %u remap 0x%x", u, off, loc ? "main" : "local", fmt, w, h, pitch, remap);
             t->ea = ea; t->fmt = fmt; t->w = w; t->h = h; t->pitch = pitch; t->remap = remap; t->sum = ~sum;
         }
         t->used = ++use_clock;
@@ -734,6 +735,66 @@ void gfx_draw(const RsxDraw *d) {
         }
     } else {
         for (u32 r = 0; r < d->nranges; r++) glDrawArrays(prim, d->first[r] - vmin, d->count[r]);
+    }
+}
+
+// ---------------------------------------------------------------- 2D copies
+// color surface that holds the w x h rectangle of an image in video memory; ox/oy = where it starts in the surface
+static Surf *surf_find_rect(const RsxImg *i, u32 w, u32 h, u32 *ox, u32 *oy) {
+    Surf *best = NULL;
+    u32 at = i->off + i->y * i->pitch + i->x * 4;
+    if (i->loc || !i->pitch) return NULL;
+    for (int k = 0; k < MAX_SURF; k++) {
+        Surf *s = &surfs[k];
+        if (!s->tex || (s->fmt & 0x100) || at < s->off || (best && best->used > s->used)) continue;
+        u32 d = at - s->off, x = d % i->pitch / 4, y = d / i->pitch;
+        if (x + w > s->w || y + h > s->h) continue;
+        best = s; *ox = x; *oy = y;
+    }
+    return best;
+}
+
+// The result always lands in guest memory too: the CPU and SPUs read it back (emblems are compressed there).
+void gfx_copy(const RsxImg *dst, const RsxImg *src, u32 w, u32 h, u32 bpp, u32 du, u32 dv) {
+    static GLuint cfbo;
+    static u8 *in, *out;
+    static size_t cap;
+    u32 sw = (u32)(((u64)(w - 1) * du) >> 20) + 1, sh = (u32)(((u64)(h - 1) * dv) >> 20) + 1, x, y;
+    if (w > 4096 || h > 4096 || sw > 4096 || sh > 4096 || !dst->pitch) return;
+    size_t need = (size_t)(sw > w ? sw : w) * (sh > h ? sh : h) * 4;
+    if (need > cap) { cap = need; in = realloc(in, cap); out = realloc(out, cap); }
+    u32 dea = rsx_ea(dst->loc, dst->off) + dst->y * dst->pitch + dst->x * bpp;
+    Surf *s = bpp == 4 ? surf_find_rect(src, sw, sh, &x, &y) : NULL;
+    if (s && s->fmt != 0xB && s->fmt != 0xC && s->fmt != 0xD) {
+        if (!cfbo) glGenFramebuffers(1, &cfbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, cfbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(x, y, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, in);
+    } else {
+        u32 sea = rsx_ea(src->loc, src->off) + src->y * src->pitch + src->x * bpp;
+        for (u32 j = 0; j < sh; j++)
+            for (u32 i = 0; i < sw; i++) {
+                u8 *o = in + (j * sw + i) * 4;
+                const u8 *p = G + sea + j * src->pitch + i * bpp;
+                if (bpp == 4) { o[0] = p[1]; o[1] = p[2]; o[2] = p[3]; o[3] = p[0]; } else { o[0] = p[0]; o[1] = p[1]; }
+            }
+    }
+    for (u32 j = 0; j < h; j++) {
+        const u8 *row = in + (size_t)(((u64)j * dv) >> 20) * sw * 4;
+        for (u32 i = 0; i < w; i++) {
+            const u8 *p = row + (((u64)i * du) >> 20) * 4;
+            u8 *g = G + dea + j * dst->pitch + i * bpp, *o = out + (j * w + i) * 4;
+            memcpy(o, p, 4);
+            if (bpp == 4) { g[0] = p[3]; g[1] = p[0]; g[2] = p[1]; g[3] = p[2]; } else { g[0] = p[0]; g[1] = p[1]; }
+        }
+    }
+    s = bpp == 4 ? surf_find_rect(dst, w, h, &x, &y) : NULL;
+    if (s && s->fmt != 0xB && s->fmt != 0xC && s->fmt != 0xD) {   // keep a render target at the destination in step
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s->tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
     }
 }
 

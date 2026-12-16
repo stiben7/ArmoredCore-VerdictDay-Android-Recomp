@@ -162,7 +162,7 @@ void osk_open(const uint16_t *title, const uint16_t *init, int limit) {
     int n = 0;
     const char *e = getenv("ACVD_OSK_TEXT");
     if (!e && init[0]) { while (init[n]) { t[n] = init[n]; n++; } }
-    else for (if (!e) e = "PILOT"; e[n] && n < limit && n < OSK_MAX - 1; n++) t[n] = (uint8_t)e[n];
+    else for (e = e ? e : "PILOT"; e[n] && n < limit && n < OSK_MAX - 1; n++) t[n] = (uint8_t)e[n];
     osk_done(0, t, n);
 }
 void osk_close(void) {}
