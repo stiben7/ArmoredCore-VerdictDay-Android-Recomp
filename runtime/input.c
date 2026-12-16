@@ -127,13 +127,28 @@ void input_poll(int port, PadState *s) {
     s->buttons |= script_buttons();
 }
 #else
-// Android: the activity layer will feed gamepad events here; until then only scripted presses
+// Android: the activity (android/main.c) feeds the gamepad state. Presses are latched until the game has polled once, so a
+// tap shorter than a frame is not lost.
+static pthread_mutex_t feed_lock = PTHREAD_MUTEX_INITIALIZER;
+static PadState fed = {1, 0, 128, 128, 128, 128, 0, 0};
+static uint16_t latched;
+void input_feed(const PadState *s) {
+    pthread_mutex_lock(&feed_lock);
+    latched |= s->buttons & ~fed.buttons;
+    fed = *s;
+    pthread_mutex_unlock(&feed_lock);
+}
 void input_poll(int port, PadState *s) {
     memset(s, 0, sizeof *s);
     s->lx = s->ly = s->rx = s->ry = 128;
     if (port != 0) return;
-    s->connected = 1;
     if (nscript < 0) script_init();
-    s->buttons = script_buttons();
+    pthread_mutex_lock(&feed_lock);
+    *s = fed;
+    s->buttons |= latched;
+    latched = 0;
+    pthread_mutex_unlock(&feed_lock);
+    s->connected = 1;
+    s->buttons |= script_buttons();
 }
 #endif

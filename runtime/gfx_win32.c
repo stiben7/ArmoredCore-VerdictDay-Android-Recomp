@@ -82,8 +82,8 @@ void glplat_size(int *w, int *h) {
     *w = r.right - r.left;
     *h = r.bottom - r.top;
 }
-#else
-// no window system yet on this platform (Android EGL frontend comes later): the backend stays disabled
+#elif !defined(__ANDROID__)
+// no window system on this platform: the backend stays disabled (Android: gfx_android.c)
 int glplat_init(int width, int height) { (void)width; (void)height; return -1; }
 void *glplat_proc(const char *name) { (void)name; return 0; }
 int glplat_is_es(void) { return 1; }

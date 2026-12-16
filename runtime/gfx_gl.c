@@ -811,6 +811,8 @@ void gfx_flip(u32 off, u32 pitch, u32 w, u32 h) {
         free(px);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    static int errs;
+    for (GLenum er; errs < 40 && (er = glGetError());) { errs++; LOGW("[gfx] GL error 0x%x at flip %llu", er, (unsigned long long)flips); }
     glplat_present();
 }
 

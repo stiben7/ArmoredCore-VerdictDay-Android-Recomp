@@ -18,3 +18,4 @@ typedef struct {
 } PadState;
 
 void input_poll(int port, PadState *s);
+void input_feed(const PadState *s);   // Android: latest gamepad state from the activity

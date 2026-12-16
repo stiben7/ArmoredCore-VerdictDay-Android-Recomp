@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.stiben7.acvdrecomp" android:versionCode="1" android:versionName="0.1" android:installLocation="preferExternal">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="30" />
+    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+    <application android:label="AC Verdict Day" android:icon="@mipmap/ic_launcher" android:hasCode="false"
+        android:extractNativeLibs="true" android:isGame="true" android:debuggable="true">
+        <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode|density"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+            <meta-data android:name="android.app.lib_name" android:value="acvd" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
