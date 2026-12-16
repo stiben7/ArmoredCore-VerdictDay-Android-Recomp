@@ -197,7 +197,32 @@ H(sys_spu_image_import) {
 static u32 sysutil_cb[4], sysutil_ud[4];
 H(cellSysutilRegisterCallback) { if (ARG32(0) < 4) { sysutil_cb[ARG32(0)] = ARG32(1); sysutil_ud[ARG32(0)] = ARG32(2); } OK(); }
 H(cellSysutilUnregisterCallback) { if (ARG32(0) < 4) sysutil_cb[ARG32(0)] = 0; OK(); }
-H(cellSysutilCheckCallback) { OK(); }
+// System events are queued and delivered to every registered callback from the game's cellSysutilCheckCallback.
+#define SYSUTIL_EVENTS 32
+static struct { u32 status, param; } su_ev[SYSUTIL_EVENTS];
+static u32 su_head, su_tail;
+static plat_mutex su_lock;   // initialised in hle_init
+static void sysutil_post(u32 status, u32 param) {
+    plat_mutex_lock(&su_lock);
+    if (su_tail - su_head < SYSUTIL_EVENTS) {
+        su_ev[su_tail % SYSUTIL_EVENTS].status = status;
+        su_ev[su_tail++ % SYSUTIL_EVENTS].param = param;
+    } else LOGE("[sysutil] event queue full, 0x%x dropped", status);
+    plat_mutex_unlock(&su_lock);
+}
+H(cellSysutilCheckCallback) {
+    for (;;) {
+        plat_mutex_lock(&su_lock);
+        if (su_head == su_tail) { plat_mutex_unlock(&su_lock); break; }
+        u32 st = su_ev[su_head % SYSUTIL_EVENTS].status, pa = su_ev[su_head % SYSUTIL_EVENTS].param;
+        su_head++;
+        plat_mutex_unlock(&su_lock);
+        LOGI("[sysutil] event 0x%x param 0x%x", st, pa);
+        for (int i = 0; i < 4; i++)
+            if (sysutil_cb[i]) hle_call_guest(c, sysutil_cb[i], 3, (u64)st, (u64)pa, (u64)sysutil_ud[i]);
+    }
+    OK();
+}
 H(cellVideoOutGetState) {
     u32 s = ARG32(2);
     memset(G + s, 0, 16);
@@ -612,6 +637,17 @@ H(cellRtcGetDayOfWeek) { s64 d = days_from_civil((s64)ARG(0), ARG32(1), ARG32(2)
 
 // ------------------------------------------------------------------ network / NP: offline
 H(cellNetCtlGetState) { wr32(ARG32(0), 0); OK(); }
+// PSN sign-in dialog: we are always offline, so it opens and closes at once as if the player had cancelled it
+H(cellNetCtlNetStartDialogLoadAsync) {
+    sysutil_post(0x0801, 0);   // CELL_SYSUTIL_NET_CTL_NETSTART_LOADED
+    sysutil_post(0x0802, 0);   // ..._FINISHED
+    OK();
+}
+H(cellNetCtlNetStartDialogUnloadAsync) {
+    if (ARG32(0)) wr32(ARG32(0) + 4, 0x80130190);   // result: CELL_NET_CTL_ERROR_DIALOG_CANCELED
+    sysutil_post(0x0803, 0);   // ..._UNLOADED
+    OK();
+}
 H(cellNetCtlGetInfo) { RET(0x80130106); }
 H(cellNetCtlGetNatInfo) { RET(0x80130106); }
 H(sceNpManagerGetStatus) { wr32(ARG32(0), (u32)-1); OK(); }
@@ -638,6 +674,7 @@ H(cellUserInfoGetStat) { u32 s = ARG32(1); memset(G + s, 0, 0x48); wr32(s, 1); m
 
 // ------------------------------------------------------------------ init
 void hle_init(void) {
+    plat_mutex_init(&su_lock);
 #define D(n) hle_def(#n, n)
     D(sys_initialize_tls); D(sys_lwmutex_create); D(sys_lwmutex_destroy); D(sys_lwmutex_lock); D(sys_lwmutex_trylock);
     D(sys_lwmutex_unlock); D(sys_lwcond_create); D(sys_lwcond_destroy); D(sys_lwcond_wait); D(sys_lwcond_signal);
@@ -663,7 +700,7 @@ void hle_init(void) {
     D(cellAudioGetPortTimestamp); D(cellAudioGetPortBlockTag);
     D(cellRtcGetCurrentClockLocalTime); D(cellRtcGetTick); D(cellRtcSetTick); D(cellRtcConvertLocalTimeToUtc);
     D(cellRtcConvertUtcToLocalTime); D(cellRtcGetDayOfWeek);
-    D(cellNetCtlGetState); D(cellNetCtlGetInfo); D(cellNetCtlGetNatInfo); D(sceNpManagerGetStatus); D(sceNpManagerGetNetworkTime);
+    D(cellNetCtlGetState); D(cellNetCtlNetStartDialogLoadAsync); D(cellNetCtlNetStartDialogUnloadAsync); D(cellNetCtlGetInfo); D(cellNetCtlGetNatInfo); D(sceNpManagerGetStatus); D(sceNpManagerGetNetworkTime);
     D(sceNpDrmIsAvailable); hle_def("sceNpDrmIsAvailable2", sceNpDrmIsAvailable);
     hle_def("sceNpManagerGetNpId", np_offline); hle_def("sceNpManagerGetOnlineName", np_offline);
     hle_def("sceNpManagerGetTicket", np_offline); hle_def("sceNpManagerRequestTicket2", np_offline);

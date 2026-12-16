@@ -158,5 +158,14 @@
 - cellGame: ContentPermit must return the directory of the last DataCheck (disc after BootCheck, /dev_hdd0/game/<dir>
   for installed or just-created data, empty strings if absent) and write PARAM.SFO for created data. Always returning
   the disc made the install end in "An error occurred while saving game data" and repeat on every boot.
-- Next stop: after the "recommended that you sign in" NOTICE the screen stays black; the game has called
-  cellNetCtlNetStartDialogLoadAsync (unimplemented) and presumably waits for its sysutil callback.
+
+## System events and the sign-in dialog
+
+- System events (sysutil_post in hle.c) are queued and delivered to the registered callbacks from the game's
+  cellSysutilCheckCallback.
+- cellNetCtlNetStartDialogLoadAsync posts LOADED (0x801) + FINISHED (0x802); UnloadAsync returns "cancelled"
+  (0x80130190) and posts UNLOADED (0x803). In "You are not signed in", OK retries and Cancel starts offline.
+- From there: FROM SOFTWARE logo, "Import Save Data", pilot Setup, Select Emblem.
+- Open: full-screen menus look too dark (they are the first to use the fp16 32x32..8x8 downsample targets, so maybe
+  exposure/tone mapping); Select Emblem says DLC catalog data is missing (unknown if normal without DLC);
+  cellSaveDataAutoLoad2/AutoSave2 and the SPURS job queue are still unimplemented, so nothing is saved.
