@@ -152,3 +152,18 @@ void input_poll(int port, PadState *s) {
     s->buttons |= script_buttons();
 }
 #endif
+
+#ifndef __ANDROID__
+// PC test build: no text box, answer with ACVD_OSK_TEXT (or the initial text / "PILOT")
+#include "osk.h"
+void osk_open(const uint16_t *title, const uint16_t *init, int limit) {
+    (void)title;
+    uint16_t t[OSK_MAX];
+    int n = 0;
+    const char *e = getenv("ACVD_OSK_TEXT");
+    if (!e && init[0]) { while (init[n]) { t[n] = init[n]; n++; } }
+    else for (if (!e) e = "PILOT"; e[n] && n < limit && n < OSK_MAX - 1; n++) t[n] = (uint8_t)e[n];
+    osk_done(0, t, n);
+}
+void osk_close(void) {}
+#endif

@@ -1,6 +1,7 @@
 // HLE of the PS3 system libraries the game imports (sysPrxForUser, cellSysutil, cellGame, cellFs, pads, audio...).
 // Each imported function gets a fake code address; ppu_call() falls through to hle_call() for those.
 #include "rt.h"
+#include "osk.h"
 #include "input.h"
 #include <stdarg.h>
 #include <stdlib.h>
@@ -637,6 +638,73 @@ H(cellRtcGetDayOfWeek) { s64 d = days_from_civil((s64)ARG(0), ARG32(1), ARG32(2)
 
 // ------------------------------------------------------------------ network / NP: offline
 H(cellNetCtlGetState) { wr32(ARG32(0), 0); OK(); }
+// ---------------------------------------------------------------- on-screen keyboard
+static u16 osk_text[OSK_MAX];
+static int osk_result;           // CellOskDialogInputFieldResult: 0 ok, 1 cancelled, 2 abort, 3 empty
+static volatile int osk_state;   // 0 unloaded, 1 open, 2 closed
+static void osk_finish(int result, const u16 *text, int len) {
+    plat_mutex_lock(&su_lock);
+    int was = osk_state;
+    if (was == 1) {
+        if (len > OSK_MAX - 1) len = OSK_MAX - 1;
+        for (int k = 0; k < len; k++) osk_text[k] = text[k];
+        osk_text[len] = 0;
+        osk_result = result;
+        osk_state = 2;
+    }
+    plat_mutex_unlock(&su_lock);
+    if (was == 1) sysutil_post(0x0503, 0);   // CELL_SYSUTIL_OSKDIALOG_FINISHED
+}
+void osk_done(int cancelled, const u16 *text, int len) { osk_finish(cancelled ? 1 : len ? 0 : 3, text, cancelled ? 0 : len); }
+static void osk_str(u32 p, u16 *o) {
+    int k = 0;
+    if (p) for (; k < OSK_MAX - 1 && (o[k] = rd16(p + 2 * k)); k++) {}
+    o[k] = 0;
+}
+H(cellOskDialogLoadAsync) {   // (container, param*, inputFieldInfo* {message*, init_text*, limit})
+    u32 in = ARG32(2);
+    if (!ARG32(1) || !in) { RET(0x8002b504); return; }
+    if (osk_state) { RET(0x8002b501); return; }
+    u16 title[OSK_MAX], init[OSK_MAX];
+    osk_str(rd32(in), title);
+    osk_str(rd32(in + 4), init);
+    u32 lim = rd32(in + 8);
+    if (lim > OSK_MAX - 1) lim = OSK_MAX - 1;
+    LOGW("[osk] open, limit %u", lim);
+    osk_text[0] = 0;
+    osk_state = 1;
+    sysutil_post(0x0502, 0);   // ..._LOADED
+    osk_open(title, init, lim);
+    OK();
+}
+static void osk_copy(u32 out) {   // {result, numCharsResultString, pResultString*}
+    wr32(out, osk_result);
+    s32 n = (s32)rd32(out + 4);
+    u32 p = rd32(out + 8);
+    if (!p || osk_result == 1 || osk_result == 2) return;
+    int k = 0;
+    for (; k < n && k < OSK_MAX - 1 && osk_text[k]; k++) wr16(p + 2 * k, osk_text[k]);
+    if (k < n || osk_text[k] == 0) wr16(p + 2 * k, 0);
+}
+H(cellOskDialogGetInputText) {
+    if (!ARG32(0)) { RET(0x8002b504); return; }
+    osk_copy(ARG32(0));
+    OK();
+}
+H(cellOskDialogUnloadAsync) {
+    if (!ARG32(0)) { RET(0x8002b504); return; }
+    osk_copy(ARG32(0));
+    LOGW("[osk] unload, result %d", osk_result);
+    osk_state = 0;
+    sysutil_post(0x0504, 0);   // ..._UNLOADED
+    OK();
+}
+H(cellOskDialogAbort) {
+    osk_finish(2, NULL, 0);
+    osk_close();
+    OK();
+}
+
 // PSN sign-in dialog: we are always offline, so it opens and closes at once as if the player had cancelled it
 H(cellNetCtlNetStartDialogLoadAsync) {
     sysutil_post(0x0801, 0);   // CELL_SYSUTIL_NET_CTL_NETSTART_LOADED
@@ -700,7 +768,8 @@ void hle_init(void) {
     D(cellAudioGetPortTimestamp); D(cellAudioGetPortBlockTag);
     D(cellRtcGetCurrentClockLocalTime); D(cellRtcGetTick); D(cellRtcSetTick); D(cellRtcConvertLocalTimeToUtc);
     D(cellRtcConvertUtcToLocalTime); D(cellRtcGetDayOfWeek);
-    D(cellNetCtlGetState); D(cellNetCtlNetStartDialogLoadAsync); D(cellNetCtlNetStartDialogUnloadAsync); D(cellNetCtlGetInfo); D(cellNetCtlGetNatInfo); D(sceNpManagerGetStatus); D(sceNpManagerGetNetworkTime);
+    D(cellNetCtlGetState); D(cellOskDialogLoadAsync); D(cellOskDialogGetInputText); D(cellOskDialogUnloadAsync); D(cellOskDialogAbort);
+    D(cellNetCtlNetStartDialogLoadAsync); D(cellNetCtlNetStartDialogUnloadAsync); D(cellNetCtlGetInfo); D(cellNetCtlGetNatInfo); D(sceNpManagerGetStatus); D(sceNpManagerGetNetworkTime);
     D(sceNpDrmIsAvailable); hle_def("sceNpDrmIsAvailable2", sceNpDrmIsAvailable);
     hle_def("sceNpManagerGetNpId", np_offline); hle_def("sceNpManagerGetOnlineName", np_offline);
     hle_def("sceNpManagerGetTicket", np_offline); hle_def("sceNpManagerRequestTicket2", np_offline);

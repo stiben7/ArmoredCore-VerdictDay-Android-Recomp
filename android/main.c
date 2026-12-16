@@ -3,6 +3,7 @@
 // SD card first, then on internal storage:  EBOOT.elf  disc/PS3_GAME/...  sdata/PS3_GAME/...  hdd0/
 // The log goes to log.txt there. An optional env.txt (KEY=VALUE lines) sets the ACVD_* debug variables.
 #include "../runtime/input.h"
+#include "../runtime/osk.h"
 #include <android/input.h>
 #include <android/log.h>
 #include <android_native_app_glue.h>
@@ -19,6 +20,7 @@ int acvd_main(int argc, char **argv);
 void gfx_android_set_window(ANativeWindow *w);
 
 static char dir[512];
+static struct android_app *the_app;
 
 // last folder with EBOOT.elf from Context.getExternalFilesDirs(null); removable storage comes after internal
 static int find_dir(struct android_app *app) {
@@ -44,6 +46,33 @@ static int find_dir(struct android_app *app) {
     }
     (*vm)->DetachCurrentThread(vm);
     return found;
+}
+
+// ---- text entry: GameActivity shows an Android text box and calls nativeText when it closes
+static void call_activity(const char *name, const uint16_t *title, const uint16_t *init, int limit) {
+    JNIEnv *e;
+    JavaVM *vm = the_app->activity->vm;
+    int attached = (*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK;
+    if (attached && (*vm)->AttachCurrentThread(vm, &e, NULL)) return;
+    jobject act = the_app->activity->clazz;
+    jclass c = (*e)->GetObjectClass(e, act);
+    if (title) {
+        int a = 0, b = 0;
+        while (title[a]) a++;
+        while (init[b]) b++;
+        jmethodID m = (*e)->GetMethodID(e, c, name, "(Ljava/lang/String;Ljava/lang/String;I)V");
+        (*e)->CallVoidMethod(e, act, m, (*e)->NewString(e, title, a), (*e)->NewString(e, init, b), (jint)limit);
+    } else (*e)->CallVoidMethod(e, act, (*e)->GetMethodID(e, c, name, "()V"));
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
+    if (attached) (*vm)->DetachCurrentThread(vm);
+}
+void osk_open(const uint16_t *title, const uint16_t *init, int limit) { call_activity("openKeyboard", title, init, limit); }
+void osk_close(void) { call_activity("closeKeyboard", NULL, NULL, 0); }
+JNIEXPORT void JNICALL Java_io_github_stiben7_acvdrecomp_GameActivity_nativeText(JNIEnv *e, jclass c, jboolean cancelled, jstring s) {
+    (void)c;
+    const jchar *t = (*e)->GetStringChars(e, s, NULL);
+    osk_done(cancelled, t, (*e)->GetStringLength(e, s));
+    (*e)->ReleaseStringChars(e, s, t);
 }
 
 static void load_env(void) {
@@ -93,10 +122,11 @@ static uint8_t stick(float v) {
     return (uint8_t)(a < 0 ? 0 : a > 255 ? 255 : a);
 }
 
+static PadState s = {1, 0, 128, 128, 128, 128, 0, 0};
+static uint16_t keys, hat, trig;
+
 static int32_t on_input(struct android_app *app, AInputEvent *e) {
     (void)app;
-    static PadState s = {1, 0, 128, 128, 128, 128, 0, 0};
-    static uint16_t keys, hat, trig;
     if (AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY) {
         uint16_t b = key_bit(AKeyEvent_getKeyCode(e));
         if (!b) return AKeyEvent_getKeyCode(e) == AKEYCODE_BACK;   // Back must not close the game
@@ -130,12 +160,18 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
             pthread_attr_setstacksize(&a, 64u << 20);
             pthread_create(&t, &a, game_thread, NULL);
         }
+    } else if (cmd == APP_CMD_LOST_FOCUS) {   // dialog or home screen in front: release everything held
+        static const PadState idle = {1, 0, 128, 128, 128, 128, 0, 0};
+        s = idle;
+        keys = hat = trig = 0;
+        input_feed(&idle);
     } else if (cmd == APP_CMD_TERM_WINDOW) {
         gfx_android_set_window(NULL);
     }
 }
 
 void android_main(struct android_app *app) {
+    the_app = app;
     if (find_dir(app) && !chdir(dir)) {
         rename("log.txt", "log_prev.txt");
         if (!freopen("log.txt", "w", stderr)) __android_log_print(ANDROID_LOG_WARN, TAG, "cannot write log.txt");

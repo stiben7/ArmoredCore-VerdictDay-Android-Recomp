@@ -33,9 +33,13 @@ if sys.argv[1]:
     im.paste(s, ((192 - s.width) // 2, (192 - s.height) // 2), s)
 im.save(sys.argv[2])
 PY
+# Java layer (text entry) -> classes.dex
+mkdir -p $OUT/classes
+javac -nowarn -source 8 -target 8 -cp "$PLATFORM" -d $OUT/classes $(find android/java -name '*.java') 2>&1 | grep -v "warning\|^Note" || true
+(cd $OUT && jar cf classes.jar -C classes . && MSYS2_ARG_CONV_EXCL='/c' cmd /c "$(cygpath -w "$BT/d8.bat")" --min-api 30 --lib "$(cygpath -w "$PLATFORM")" --output . classes.jar)
 "$BT/aapt2.exe" compile --dir $OUT/res -o $OUT/res.zip
 "$BT/aapt2.exe" link -o $OUT/unsigned.apk --manifest android/AndroidManifest.xml -I "$PLATFORM" $OUT/res.zip
-(cd $OUT && jar uf unsigned.apk lib/arm64-v8a/libacvd.so)
+(cd $OUT && jar uf unsigned.apk lib/arm64-v8a/libacvd.so classes.dex)
 "$BT/zipalign.exe" -f -p 4 $OUT/unsigned.apk $OUT/aligned.apk
 MSYS2_ARG_CONV_EXCL='/c' cmd /c "$(cygpath -w "$BT/apksigner.bat")" sign --ks "$(cygpath -w ~/.android/debug.keystore)" --ks-pass pass:android \
   --out "$(cygpath -w $OUT/acvd.apk)" "$(cygpath -w $OUT/aligned.apk)"
