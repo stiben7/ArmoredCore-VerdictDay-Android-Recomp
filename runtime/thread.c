@@ -85,6 +85,34 @@ extern void (*plat_watch_hook)(void);
 __attribute__((constructor)) static void crash_hook_init(void) { plat_crash_hook = crash_dump; plat_watch_hook = watch_where; }
 u64 thread_id(PPUThread *t) { return t ? t->id : 0; }
 
+extern PPUContext *volatile g_trace_ctx;
+void ppu_trace_dump(const char *path);
+void thread_trace_main(u32 ms, const char *path) {   // record the main thread's indirect calls for a while
+    g_trace_ctx = &threads[0]->ctx;
+    plat_usleep(ms * 1000);
+    g_trace_ctx = NULL;
+    plat_usleep(100000);
+    ppu_trace_dump(path);
+}
+
+// call chains of all live guest threads (read while they run, so a frame may be torn)
+void thread_dump_all(void) {
+    for (int k = 0; k < MAX_THREADS; k++) {
+        PPUThread *t = threads[k];
+        if (!t || t->done) continue;
+        char b[700];
+        int n = snprintf(b, sizeof b, "[dump] %s (0x%llx) lr 0x%llx:", t->name, (unsigned long long)t->id, (unsigned long long)t->ctx.lr);
+        u32 sp = (u32)t->ctx.r[1];
+        for (int i = 0; i < 40 && n < 680 && sp >= AREA_STACK_BASE && sp < AREA_STACK_BASE + AREA_STACK_SIZE - 32; i++) {
+            u32 next = (u32)rd64(sp);
+            if (next <= sp || next - sp > 0x100000) break;
+            n += snprintf(b + n, sizeof b - n, " %x", (u32)rd64(next + 16));
+            sp = next;
+        }
+        LOGW("%s", b);
+    }
+}
+
 static void tinit_once(void) {
     if (!tinit) { plat_mutex_init(&tlock); tinit = 1; }
 }

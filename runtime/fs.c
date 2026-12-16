@@ -33,6 +33,7 @@ int path_to_host(const char *g, char *out, size_t n) {
     else if (!strncmp(g, "/host_root", 10)) { root = g_disc_root; rest = g + 10; }
     else if (!strncmp(g, "/dev_hdd0", 9)) { root = g_hdd_root; rest = g + 9; }
     else if (!strncmp(g, "/dev_hdd1", 9)) { snprintf(tmp, sizeof tmp, "%s/../hdd1", g_hdd_root); root = tmp; rest = g + 9; }
+    else if (!strncmp(g, "/dev_flash/", 11)) { snprintf(tmp, sizeof tmp, "%s/../flash", g_hdd_root); root = tmp; rest = g; }   // firmware files: tools/unpup.py
     else { LOGW("[fs] unmapped path %s", g); return -1; }
     if (ends_with_sdat(g) && g_sdata_root[0] && (root == g_disc_root || !strncmp(g, "/app_home", 9))) {
         // read the decrypted copy instead of the encrypted disc file

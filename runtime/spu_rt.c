@@ -88,13 +88,43 @@ _Noreturn void spu_thread_exit(SPUThread *t) {
     longjmp(t->exit_jb, 1);
 }
 
+// Position-independent modules (FMOD's effect plug-ins, the firmware's MP3 decoder) that a program copied into its local
+// store: find the one containing LS address `to` by its text, and report the offset it runs at.
+static const SPUImage *find_module(SPUThread *t, u32 to, u32 *base) {
+    enum { SIG = 256 };
+    for (int k = 0; k < 8; k++) {
+        const SPUImage *im = t->mod[k].img;
+        u32 b = t->mod[k].base;
+        if (im && to - b >= im->lo && to - b < im->hi && !memcmp(t->ctx.ls + b + im->lo, im->text, SIG)) { *base = b; return im; }
+    }
+    const SPUImage *best = NULL;   // the closest start below `to`
+    u32 at = 0;
+    for (int i = 0; i < spu_image_count; i++) {
+        const SPUImage *im = &spu_images[i];
+        u32 size = im->hi - im->lo;
+        if (im == t->img || size < SIG) continue;
+        for (u32 a = to & ~15u; to - a < size; a -= 16) {
+            if (best && a <= at) break;
+            if (a + SIG <= LS_SIZE && !memcmp(t->ctx.ls + a, im->text, SIG)) { best = im; at = a; break; }
+            if (a < 16) break;
+        }
+    }
+    if (!best) return NULL;
+    *base = at - best->lo;
+    t->mod[t->mod_next % 8].img = best;
+    t->mod[t->mod_next++ % 8].base = *base;
+    LOGI("[spu] %s: module %s at LS 0x%05x", t->name, best->name, at);
+    return best;
+}
+
 void spu_run(SPUThread *t, u32 pc) {
     cur = t;
     t->ctx.pc = pc;
     t->ctx.base = 0;
+    const SPUImage *volatile im = t->img;
     if (setjmp(t->exit_jb)) return;
     while (!t->done) {
-        t->img->fn(&t->ctx);
+        im->fn(&t->ctx);
         if (t->done) break;
         u32 to = t->ctx.pc & 0x3FFFC;
         if (t->syscall_addr && to == t->syscall_addr && t->on_syscall) {
@@ -103,7 +133,11 @@ void spu_run(SPUThread *t, u32 pc) {
             continue;
         }
         if (t->ctx.status) break;   // stop-and-signal asked to leave
-        LOGE("[spu] %s (%s): branch to 0x%05x, which is not a known entry point (lr 0x%x)", t->name, t->img->name, to,
+        u32 mb;
+        const SPUImage *m;
+        if (im != t->img && to >= t->img->lo && to < t->img->hi) { im = t->img; t->ctx.base = 0; t->ctx.pc = to; continue; }   // back from a module
+        if ((m = find_module(t, to, &mb)) && (m != im || mb != t->ctx.base)) { im = m; t->ctx.base = mb; t->ctx.pc = to; continue; }
+        LOGE("[spu] %s (%s): branch to 0x%05x, which is not a known entry point (lr 0x%x)", t->name, im->name, to,
              t->ctx.r[0].u32[3]);
         rt_fatal("SPU control flow left the compiled image");
     }
@@ -135,6 +169,9 @@ static void dma_list(SPUThread *t, int get) {
         if (e0 & 0x80000000u) LOGW("[spu] %s: DMA list stall-and-notify not supported (ignored)", t->name);
     }
 }
+
+void spu_line_lock(void) { plat_mutex_lock(&rsv_lock); }
+void spu_line_unlock(void) { plat_mutex_unlock(&rsv_lock); }
 
 static int spu_trace = -1;
 static void getllar(SPUThread *t) {
@@ -335,6 +372,11 @@ int spu_stop(SPUContext *s, u32 code, u32 next_pc) {
 void spu_halt(SPUContext *s, u32 pc) {
     SPUThread *t = T(s);
     LOGE("[spu] %s (%s): halt at 0x%x", t->name, t->img ? t->img->name : "?", pc);
+    for (int i = 0; i < 128; i += 4)   // an assertion in the SPU program failed: show what it saw
+        LOGE("[spu]   r%-3d %08x %08x %08x %08x", i, s->r[i].u32[3], s->r[i + 1].u32[3], s->r[i + 2].u32[3], s->r[i + 3].u32[3]);
+    const char *dump = getenv("ACVD_SPU_DUMP");
+    FILE *f = dump ? fopen(dump, "wb") : NULL;
+    if (f) { fwrite(s->ls, 1, LS_SIZE, f); fclose(f); LOGE("[spu]   local store written to %s", dump); }
     s->status = 0x20000;
     spu_thread_exit(t);
 }

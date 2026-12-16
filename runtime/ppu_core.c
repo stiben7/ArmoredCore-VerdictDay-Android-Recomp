@@ -24,9 +24,34 @@ static ppu_fn lookup(u32 addr) {
     return lo < ppu_func_count && ppu_func_addr[lo] == addr ? ppu_func_ptr[lo] : NULL;
 }
 
+// Debug trace ("trace" in the ACVD_CTL file): unique indirect calls of one thread with object, its vtable and result.
+PPUContext *volatile g_trace_ctx;
+static struct { u32 from, to, self, vt; u32 ret, depth, n; } tr[8192];
+static u32 trn, trdepth;
+static void ppu_trace_call(PPUContext *c, u32 addr, ppu_fn f) {
+    u32 from = c->cia, self = (u32)c->r[3], vt = self >= 0x10000 && self < 0x40000000 ? rd32(self) : 0, i;
+    for (i = 0; i < trn; i++) if (tr[i].from == from && tr[i].to == addr && tr[i].self == self) break;
+    if (i == trn && trn < 8192) { trn++; tr[i].from = from; tr[i].to = addr; tr[i].self = self; tr[i].vt = vt; tr[i].depth = trdepth; tr[i].n = 0; }
+    trdepth++;
+    f(c);
+    trdepth--;
+    if (i < trn) { tr[i].ret = (u32)c->r[3]; tr[i].n++; }
+}
+void ppu_trace_dump(const char *path) {
+    FILE *o = fopen(path, "w");
+    if (!o) return;
+    for (u32 i = 0; i < trn; i++) fprintf(o, "%u\t%x\t%x\t%x\t%x\t%x\t%u\n", tr[i].depth, tr[i].from, tr[i].to, tr[i].self, tr[i].vt, tr[i].ret, tr[i].n);
+    fclose(o);
+    trn = 0;
+}
+
 void ppu_call(PPUContext *c, u32 addr) {
     ppu_fn f = lookup(addr);
-    if (f) { f(c); return; }
+    if (f) {
+        if (g_trace_ctx == c) ppu_trace_call(c, addr, f);
+        else f(c);
+        return;
+    }
     if (hle_call && hle_call(c, addr)) return;
     fprintf(stderr, "[ppu] call to unknown address 0x%08x from 0x%08x (lr 0x%llx)\n",
             addr, c->cia, (unsigned long long)c->lr);

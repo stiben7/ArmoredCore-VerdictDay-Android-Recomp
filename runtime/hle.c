@@ -184,15 +184,30 @@ H(sys_mmapper_unmap_memory) { if (ARG32(1)) wr32(ARG32(1), 0); OK(); }
 static u32 next_prx = 0x23000001;
 H(sys_prx_load_module) { LOGW("[hle] sys_prx_load_module(%s) -> fake", rdstr(ARG32(0))); RET(next_prx++); }
 H(sys_prx_load_module_by_fd) { RET(next_prx++); }
-H(sys_spu_image_import) {
-    // sys_spu_image: u32 type, u32 entry_point, u32 segs, s32 nsegs. The SPU side is not implemented yet.
+H(sys_spu_image_import) {   // (img, elf, type): sys_spu_image = { type, entry, segs, nsegs }, segment = { type, ls, size, pad, addr, pad }
     u32 img = ARG32(0), src = ARG32(1);
-    wr32(img, 1);
-    wr32(img + 4, rd32(src) == 0x7F454C46 ? rd32(src + 0x18) : 0);
-    wr32(img + 8, src);
-    wr32(img + 12, 0);
+    if (rd32(src) != 0x7F454C46) { RET(0x8001000B); return; }   // CELL_ENOEXEC
+    u32 ph = src + rd32(src + 0x1C), n = rd16(src + 0x2C), segs = gmalloc(2 * n * 0x18 + 16, 16), k = 0;
+    for (u32 i = 0; i < n; i++, ph += 32) {
+        u32 type = rd32(ph), off = rd32(ph + 4), va = rd32(ph + 8), fsz = rd32(ph + 16), msz = rd32(ph + 20);
+        struct { u32 type, ls, size, addr; } out[2] = {{0}};
+        if (type == 1 && fsz) out[0].type = 1, out[0].ls = va, out[0].size = fsz, out[0].addr = src + off;                // copy
+        if (type == 1 && msz > fsz) out[1].type = 2, out[1].ls = va + fsz, out[1].size = msz - fsz;                       // fill
+        if (type == 4) out[0].type = 4, out[0].size = 0x20, out[0].addr = src + off + 0x14;                               // info
+        for (int j = 0; j < 2; j++) {
+            if (!out[j].type) continue;
+            u32 e = segs + 0x18 * k++;
+            memset(G + e, 0, 0x18);
+            wr32(e, out[j].type); wr32(e + 4, out[j].ls); wr32(e + 8, out[j].size); wr32(e + 16, out[j].addr);
+        }
+    }
+    wr32(img, 0);               // SYS_SPU_IMAGE_TYPE_USER
+    wr32(img + 4, rd32(src + 0x18));
+    wr32(img + 8, segs);
+    wr32(img + 12, k);
     OK();
 }
+H(sys_spu_image_close) { gfree(rd32(ARG32(0) + 8)); OK(); }
 
 // ------------------------------------------------------------------ cellSysutil
 static u32 sysutil_cb[4], sysutil_ud[4];
@@ -526,81 +541,6 @@ H(cellMouseGetInfo) { memset(G + ARG32(0), 0, 0x30); OK(); }
 H(cellKbRead) { memset(G + ARG32(1), 0, 8); OK(); }
 H(cellMouseGetDataList) { memset(G + ARG32(1), 0, 8); OK(); }
 
-// ------------------------------------------------------------------ cellAudio (clock only, no sound yet)
-#define AUDIO_PORTS 8
-static struct { int open, started; u32 nch, nblk, addr, size, tags[16]; u64 stamps[16]; } aport[AUDIO_PORTS];
-static u32 audio_index_area;  // u64 read index per port
-static u64 audio_keys[8];
-static int audio_running;
-static void *audio_thread(void *arg) {
-    (void)arg;
-    u64 next = plat_usec(), tag = 1;
-    for (;;) {
-        next += 5333;  // 256 samples at 48 kHz
-        u64 now = plat_usec();
-        if (next > now) plat_usleep(next - now);
-        for (int p = 0; p < AUDIO_PORTS; p++) {
-            if (!aport[p].started) continue;
-            u64 idx = (rd64(audio_index_area + 8 * p) + 1) % aport[p].nblk;
-            wr64(audio_index_area + 8 * p, idx);
-            aport[p].tags[idx] = (u32)tag;
-            aport[p].stamps[idx] = now;
-        }
-        tag++;
-        for (int k = 0; k < 8; k++) if (audio_keys[k]) {
-            u32 q = equeue_find_key(audio_keys[k]);
-            if (q) equeue_send(q, 0, 0, 0, 0);
-        }
-    }
-    return NULL;
-}
-H(cellAudioInit) {
-    if (!audio_index_area) audio_index_area = gmalloc(8 * AUDIO_PORTS, 128);
-    if (!audio_running) { audio_running = 1; plat_thread t; plat_thread_create(&t, audio_thread, NULL, 1 << 20); }
-    OK();
-}
-H(cellAudioPortOpen) {
-    u32 prm = ARG32(0);
-    for (int p = 0; p < AUDIO_PORTS; p++) {
-        if (aport[p].open) continue;
-        aport[p].open = 1;
-        aport[p].nch = (u32)rd64(prm);
-        aport[p].nblk = (u32)rd64(prm + 8);
-        aport[p].size = aport[p].nch * aport[p].nblk * 256 * 4;
-        aport[p].addr = gmalloc(aport[p].size, 0x100);
-        wr32(ARG32(1), p);
-        OK();
-        return;
-    }
-    RET(0x80310705);  // CELL_AUDIO_ERROR_PORT_FULL
-}
-H(cellAudioGetPortConfig) {
-    u32 p = ARG32(0), cfg = ARG32(1);
-    if (p >= AUDIO_PORTS || !aport[p].open) { RET(0x80310704); return; }
-    wr32(cfg, audio_index_area + 8 * p);
-    wr32(cfg + 4, aport[p].started ? 2 : 1);
-    wr64(cfg + 8, aport[p].nch);
-    wr64(cfg + 16, aport[p].nblk);
-    wr32(cfg + 24, aport[p].size);
-    wr32(cfg + 28, aport[p].addr);
-    OK();
-}
-H(cellAudioPortStart) { if (ARG32(0) < AUDIO_PORTS) aport[ARG32(0)].started = 1; OK(); }
-H(cellAudioPortStop) { if (ARG32(0) < AUDIO_PORTS) aport[ARG32(0)].started = 0; OK(); }
-H(cellAudioPortClose) { if (ARG32(0) < AUDIO_PORTS) aport[ARG32(0)].open = aport[ARG32(0)].started = 0; OK(); }
-H(cellAudioCreateNotifyEventQueue) {
-    static u64 k = 0x8000CA0000000000ull;
-    u64 key = k++;
-    u32 q = equeue_create_host(32, key);
-    wr32(ARG32(0), q);
-    wr64(ARG32(1), key);
-    OK();
-}
-H(cellAudioSetNotifyEventQueue) { for (int i = 0; i < 8; i++) if (!audio_keys[i]) { audio_keys[i] = ARG(0); break; } OK(); }
-H(cellAudioRemoveNotifyEventQueue) { for (int i = 0; i < 8; i++) if (audio_keys[i] == ARG(0)) audio_keys[i] = 0; OK(); }
-H(cellAudioGetPortTimestamp) { u32 p = ARG32(0); wr64(ARG32(2), p < AUDIO_PORTS ? aport[p].stamps[ARG(1) % 16] : 0); OK(); }
-H(cellAudioGetPortBlockTag) { u32 p = ARG32(0); wr64(ARG32(2), p < AUDIO_PORTS ? aport[p].tags[ARG(1) % 16] : 0); OK(); }
-
 // ------------------------------------------------------------------ cellRtc (ticks = microseconds since 0001-01-01)
 static s64 days_from_civil(s64 y, unsigned m, unsigned d) {
     y -= m <= 2;
@@ -750,7 +690,7 @@ void hle_init(void) {
     D(sys_process_is_stack); D(sys_time_get_system_time); D(sys_get_random_number); D(sys_spinlock_initialize);
     D(sys_spinlock_lock); D(sys_spinlock_trylock); D(sys_spinlock_unlock); D(_sys_heap_create_heap); D(_sys_heap_delete_heap);
     D(_sys_heap_malloc); D(_sys_heap_memalign); D(_sys_heap_free); D(sys_mmapper_allocate_memory); D(sys_mmapper_free_memory);
-    D(sys_mmapper_unmap_memory); D(sys_prx_load_module); D(sys_prx_load_module_by_fd); D(sys_spu_image_import);
+    D(sys_mmapper_unmap_memory); D(sys_prx_load_module); D(sys_prx_load_module_by_fd); D(sys_spu_image_import); D(sys_spu_image_close);
     hle_def("sys_prx_load_module_on_memcontainer", sys_prx_load_module);
     hle_def("sys_prx_load_module_on_memcontainer_by_fd", sys_prx_load_module_by_fd);
     D(cellSysutilRegisterCallback); D(cellSysutilUnregisterCallback); D(cellSysutilCheckCallback); D(cellVideoOutGetState);
@@ -763,9 +703,6 @@ void hle_init(void) {
     D(cellFsOpendir); D(cellFsReaddir); D(cellFsClosedir); D(cellFsMkdir); D(cellFsRmdir); D(cellFsUnlink); D(cellFsRename);
     D(cellFsFtruncate); D(cellFsGetFreeSize); D(cellFsSdataOpen); D(cellFsAioRead); D(cellFsAioWrite);
     D(cellPadGetInfo2); D(cellPadGetData); D(cellPadSetPortSetting); D(cellKbGetInfo); D(cellMouseGetInfo); D(cellKbRead); D(cellMouseGetDataList);
-    D(cellAudioInit); D(cellAudioPortOpen); D(cellAudioGetPortConfig); D(cellAudioPortStart); D(cellAudioPortStop);
-    D(cellAudioPortClose); D(cellAudioCreateNotifyEventQueue); D(cellAudioSetNotifyEventQueue); D(cellAudioRemoveNotifyEventQueue);
-    D(cellAudioGetPortTimestamp); D(cellAudioGetPortBlockTag);
     D(cellRtcGetCurrentClockLocalTime); D(cellRtcGetTick); D(cellRtcSetTick); D(cellRtcConvertLocalTimeToUtc);
     D(cellRtcConvertUtcToLocalTime); D(cellRtcGetDayOfWeek);
     D(cellNetCtlGetState); D(cellOskDialogLoadAsync); D(cellOskDialogGetInputText); D(cellOskDialogUnloadAsync); D(cellOskDialogAbort);
@@ -780,6 +717,7 @@ void hle_init(void) {
     gcm_register();
     spurs_register();
     savedata_register();
+    audio_register();
     sfo_load();
     // imports first, in table order, so import i has code address HLE_CODE_BASE + 4*i
     for (int i = 0; i < g_import_count; i++) {

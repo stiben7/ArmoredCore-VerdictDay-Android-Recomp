@@ -158,7 +158,34 @@ def find_def(img, start, addr, reg, limit=24, through_calls=False):
     return None, None
 
 
+def inline_table(img, bctr_addr):
+    """Fallback for "lwzx rE; extsw; add rX; mtctr rX; bctr" with the relative table right behind the bctr (GCC's usual
+    place): entries run until the first target behind the table or the first word that does not lead to code."""
+    w = [img.u32(bctr_addr - 4 * k) for k in (4, 3, 2, 1)]
+    if None in w or any(x >> 26 != 31 for x in w):
+        return None
+    if [(x >> 1) & 0x3FF for x in (w[0], w[1], w[3])] != [23, 986, 467] or (w[2] >> 1) & 0x1FF != 266:
+        return None
+    base = end = bctr_addr + 4
+    end += 4 * 1024
+    targets = []
+    while base + 4 * len(targets) < end:
+        e = img.u32(base + 4 * len(targets))
+        t = (base + sext(e, 32)) & 0xFFFFFFFF if e is not None else 1
+        if t & 3 or not img.is_code(t) or abs(t - bctr_addr) > 0x40000 or t == base:
+            break
+        targets.append(t)
+        if t > base:
+            end = min(end, t)
+    return targets if len(targets) >= 2 else None
+
+
 def resolve_table(img, fstart, bctr_addr, toc):
+    a, b = match_table(img, fstart, bctr_addr, toc), inline_table(img, bctr_addr)
+    return a + [t for t in b if t not in a] if a and b else a or b   # extra targets only add labels
+
+
+def match_table(img, fstart, bctr_addr, toc):
     """Recognise the SDK GCC switch pattern. Returns list of targets or None."""
     a = bctr_addr - 4
     rx = None

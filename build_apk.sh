@@ -21,7 +21,7 @@ ls gen/ppu_*.c gen/spu/*.c runtime/*.c android/main.c "$GLUE/android_native_app_
   for h in $d; do [ $h -nt $o ] && s=1; done
   [ $s = 0 ] || { x=; [ {} = runtime/main.c ] && x=-Dmain=acvd_main; "$CC" $CFLAGS $x -c {} -o $o || { echo "FAILED {}"; exit 255; }; }'
 "$CC" --target=aarch64-linux-android30 -shared -o $OUT/libacvd.sym.so $OUT/obj/*.o -u ANativeActivity_onCreate \
-  -landroid -llog -lEGL -lm -Wl,--no-undefined -Wl,-z,max-page-size=16384
+  -landroid -llog -lEGL -laaudio -lm -Wl,--no-undefined -Wl,-z,max-page-size=16384
 "${CC%clang.exe}llvm-strip.exe" -o $OUT/lib/arm64-v8a/libacvd.so $OUT/libacvd.sym.so
 python -I - "${ICON_SRC:-}" $OUT/res/mipmap-xhdpi/ic_launcher.png <<'PY'
 import sys

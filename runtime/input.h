@@ -19,3 +19,4 @@ typedef struct {
 
 void input_poll(int port, PadState *s);
 void input_feed(const PadState *s);   // Android: latest gamepad state from the activity
+void input_ctl_init(void);            // debug commands from the ACVD_CTL file

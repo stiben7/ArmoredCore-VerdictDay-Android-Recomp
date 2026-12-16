@@ -18,6 +18,8 @@ typedef struct SPUThread SPUThread;
 struct SPUThread {
     SPUContext ctx;
     const SPUImage *img;
+    struct { const SPUImage *img; u32 base; } mod[8];   // position-independent modules last found in LS
+    u32 mod_next;
     char name[48];
     // MFC
     u32 mfc_lsa, mfc_eah, mfc_eal, mfc_size, mfc_tag;
@@ -40,6 +42,8 @@ void spu_thread_free(SPUThread *t);
 int  spu_load_elf(SPUThread *t, u32 ea_elf, u32 *entry);   // copies PT_LOAD segments into LS, finds the image
 void spu_run(SPUThread *t, u32 pc);                         // runs until exit / stop
 _Noreturn void spu_thread_exit(SPUThread *t);
+void spu_line_lock(void);       // PPU-side HLE that updates a 128-byte line SPU code handles with getllar/putllc
+void spu_line_unlock(void);
 void spu_port_connect(u32 port, u32 queue);                  // SPU thread event port -> lv2 event queue
 void spu_port_disconnect(u32 port);
 int  spu_port_free(u32 port);

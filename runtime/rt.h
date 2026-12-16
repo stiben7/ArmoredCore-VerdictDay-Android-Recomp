@@ -42,6 +42,8 @@ PPUThread *thread_current(void);
 u64  thread_id(PPUThread *t);
 u32  thread_create(PPUContext *parent, u32 entry_opd, u64 arg, s32 prio, u32 stack, u64 flags, const char *name, u64 *id_out);
 _Noreturn void thread_exit(PPUContext *c, u64 status);
+void thread_dump_all(void);
+void thread_trace_main(u32 ms, const char *path);
 int  thread_join(u64 id, u64 *status);
 void thread_run_main(u32 entry_opd, u32 toc_from_opd, u64 *args, int nargs);
 u32  tls_alloc_for_thread(void);
@@ -70,6 +72,7 @@ void gfree(u32 addr);
 // ---- HLE / loader
 void hle_init(void);
 void spurs_register(void);   // spurs.c
+void audio_register(void);      // audio.c
 void savedata_register(void);   // savedata.c
 void spu_rt_init(void);      // spu_rt.c
 int  hle_resolve_imports(void);

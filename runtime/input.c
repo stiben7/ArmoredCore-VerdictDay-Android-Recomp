@@ -44,12 +44,50 @@ static void script_init(void) {
     LOGW("[pad] %d scripted presses", nscript);
 }
 
+static volatile uint16_t ctl_bits;   // from the ACVD_CTL file, below
 static uint16_t script_buttons(void) {
     u64 t = plat_usec() - t0;
-    uint16_t b = 0;
+    uint16_t b = ctl_bits;
     for (int k = 0; k < nscript; k++)
         if (t >= script[k].at_us && t < script[k].at_us + 150000) b |= script[k].bit;
     return b;
+}
+
+// ACVD_CTL=file: commands read from that file while running, then the file is removed. Words: button names (pressed one
+// after another, 150 ms each), "threads" (log every guest thread's call chain), "peek:ADDR" (log 64 bytes), "log:N".
+static void *ctl_main(void *path) {
+    for (;;) {
+        plat_usleep(100000);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        if (!n || remove(path)) continue;
+        buf[n] = 0;
+        for (char *w = strtok(buf, " \r\n"); w; w = strtok(NULL, " \r\n")) {
+            if (!strcmp(w, "threads")) thread_dump_all();
+            else if (!strcmp(w, "trace")) thread_trace_main(200, "run/trace.tsv");
+            else if (!strncmp(w, "log:", 4)) g_log_level = atoi(w + 4);
+            else if (!strncmp(w, "peek:", 5)) {
+                u32 a = (u32)strtoul(w + 5, NULL, 16);
+                LOGW("[peek] %08x: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", a, rd32(a), rd32(a + 4),
+                     rd32(a + 8), rd32(a + 12), rd32(a + 16), rd32(a + 20), rd32(a + 24), rd32(a + 28), rd32(a + 32), rd32(a + 36),
+                     rd32(a + 40), rd32(a + 44), rd32(a + 48), rd32(a + 52), rd32(a + 56), rd32(a + 60));
+            }
+            for (size_t k = 0; k < sizeof names / sizeof names[0]; k++)
+                if (!strcmp(w, names[k].name)) {
+                    ctl_bits = names[k].bit; plat_usleep(150000);
+                    ctl_bits = 0; plat_usleep(250000);
+                }
+        }
+    }
+    return NULL;
+}
+void input_ctl_init(void) {
+    static plat_thread th;
+    char *p = getenv("ACVD_CTL");
+    if (p) plat_thread_create(&th, ctl_main, p, 0);
 }
 
 #ifdef _WIN32

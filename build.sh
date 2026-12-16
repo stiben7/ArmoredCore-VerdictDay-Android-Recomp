@@ -16,5 +16,5 @@ rm -f "$OUT"
 "$AR" rcs "$OUT" $(ls build/obj/*.o | grep -v '/main.o$')
 ls -la "$OUT"
 # command-line test binary for adb (push with the game files and run from /data/local/tmp)
-"$CC" --target=aarch64-linux-android30 -o build/acvd-arm64 build/obj/main.o "$OUT" -lm -lEGL -landroid
+"$CC" --target=aarch64-linux-android30 -o build/acvd-arm64 build/obj/main.o "$OUT" -lm -lEGL -landroid -laaudio
 ls -la build/acvd-arm64

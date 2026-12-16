@@ -41,7 +41,7 @@ typedef struct Task {
 } Task;
 
 typedef struct Taskset {
-    u32 addr, spurs;
+    u32 addr, spurs, wid;      // wid: SPURS workload id, 0..31
     u64 args;
     int shutdown;
     Task *task[MAX_TASKS];
@@ -52,6 +52,11 @@ static Taskset *tasksets;
 static Taskset *ts_find(u32 addr) {
     for (Taskset *t = tasksets; t; t = t->next) if (t->addr == addr) return t;
     return NULL;
+}
+
+static u32 ts_by_wid(u32 spurs, u32 wid) {
+    for (Taskset *t = tasksets; t; t = t->next) if (t->addr && t->spurs == spurs && t->wid == wid) return t->addr;
+    return 0;
 }
 
 static void bit_set(u32 addr, u32 id, int on) {   // 128-bit big-endian task bitsets in CellSpursTaskset
@@ -167,6 +172,7 @@ static s32 task_create(u32 taskset, u32 id_out, u32 elf, u32 context, const u8 *
     // library's context check fails every queue/event call with 0x80410909 without it)
     ls_wr32(&s->ctx, 0x1C0, 0);
     ls_wr32(&s->ctx, 0x1C4, (u32)ts->spurs);
+    ls_wr32(&s->ctx, 0x1DC, ts->wid);                       // wklCurrentId
     ls[0x1E8] = 'T';   // LS holds guest bytes in big-endian order, like G
     ls[0x1E9] = 'K';
     ls_wr32(&s->ctx, 0x27B8, 0);
@@ -246,10 +252,16 @@ H(cellSpursAttachLv2EventQueue) {    // (spurs, queue, u8 *port, isDynamic)
 H(cellSpursDetachLv2EventQueue) { spu_port_disconnect(ARG32(1) & 0xFF); OK(); }
 
 // ---------------------------------------------------------------- event flags (PPU side)
-// CellSpursEventFlag: events u16 @0, direction @0xE, clearMode @0xF.
+// CellSpursEventFlag: events u16 @0, spuTaskPendingRecv @2, spuTaskUsedWaitSlots @8, spuTaskWaitMode @0xA (1 = AND), isIwl @0xD,
+// direction @0xE, clearMode @0xF, spuTaskWaitMask u16[16] @0x10, pendingRecvTaskEvents u16[16] @0x30, waitingTaskId u8[16] @0x50,
+// waitingTaskWklId u8[16] @0x60, addr u64 @0x70 (taskset, or the SPURS instance if isIwl). Slot i is bit 0x8000 >> i.
+// A PPU waiter polls instead of filling ppuWaitMask (@4); a waiting SPU task sleeps until the setter signals it.
+static s32 send_signal(u32 taskset, u32 id);
+
 H(_cellSpursEventFlagInitialize) {   // (spurs, taskset, flag, clearMode, direction)
     u32 f = ARG32(2);
     memset(G + f, 0, 128);
+    G[f + 0xD] = ARG32(1) == 0;
     G[f + 0xE] = (u8)ARG32(4);
     G[f + 0xF] = (u8)ARG32(3);
     wr64(f + 0x70, ARG32(1) ? ARG32(1) : ARG32(0));
@@ -258,32 +270,52 @@ H(_cellSpursEventFlagInitialize) {   // (spurs, taskset, flag, clearMode, direct
 H(cellSpursEventFlagAttachLv2EventQueue) { OK(); }
 H(cellSpursEventFlagDetachLv2EventQueue) { OK(); }
 H(cellSpursEventFlagSet) {
+    u32 f = ARG32(0);
+    u16 wake = 0, clear = 0;
+    spu_line_lock();
+    u16 ev = rd16(f) | (u16)ARG32(1), slots = rd16(f + 8) & ~rd16(f + 2), and_mode = rd16(f + 0xA);
+    for (u32 i = 0; i < 16; i++) {
+        u16 bit = 0x8000 >> i;
+        if (!(slots & bit)) continue;
+        u16 want = rd16(f + 0x10 + 2 * i), got = ev & want;
+        if (got != want && ((and_mode & bit) || !got)) continue;
+        wr16(f + 0x30 + 2 * i, got);
+        wake |= bit;
+        clear |= got;
+    }
+    wr16(f, G[f + 0xF] == 0 ? ev & ~clear : ev);
+    if (wake) wr16(f + 2, rd16(f + 2) | wake);
+    spu_line_unlock();
+    for (u32 i = 0; i < 16; i++) {
+        if (!(wake & (0x8000 >> i))) continue;
+        u32 ts = (u32)rd64(f + 0x70);
+        if (G[f + 0xD]) ts = ts_by_wid(ts, G[f + 0x60 + i]);
+        send_signal(ts, G[f + 0x50 + i]);
+    }
     plat_mutex_lock(&lk);
-    wr16(ARG32(0), rd16(ARG32(0)) | (u16)ARG32(1));
     plat_cond_broadcast(&cv);
     plat_mutex_unlock(&lk);
     OK();
 }
 H(cellSpursEventFlagClear) {
-    plat_mutex_lock(&lk);
+    spu_line_lock();
     wr16(ARG32(0), rd16(ARG32(0)) & ~(u16)ARG32(1));
-    plat_mutex_unlock(&lk);
+    spu_line_unlock();
     OK();
 }
 static s32 ef_wait(u32 f, u32 pmask, u32 mode, int block) {   // mode: 0 OR, 1 AND
     u16 want = rd16(pmask);
-    plat_mutex_lock(&lk);
     for (;;) {
-        u16 ev = rd16(f);
-        int hit = mode ? (ev & want) == want : (ev & want) != 0;
-        if (hit) {
-            wr16(pmask, ev);
-            if (G[f + 0xF] == 0) wr16(f, ev & ~want);   // CELL_SPURS_EVENT_FLAG_CLEAR_AUTO
-            plat_mutex_unlock(&lk);
-            return CELL_OK;
-        }
-        if (!block) { plat_mutex_unlock(&lk); return TASK_ERR(E_BUSY); }
+        spu_line_lock();
+        u16 ev = rd16(f), got = ev & want;
+        int hit = got == want || (mode == 0 && got);
+        if (hit && G[f + 0xF] == 0) wr16(f, ev & ~got);   // CELL_SPURS_EVENT_FLAG_CLEAR_AUTO
+        spu_line_unlock();
+        if (hit) { wr16(pmask, got); return CELL_OK; }
+        if (!block) return TASK_ERR(E_BUSY);
+        plat_mutex_lock(&lk);
         plat_cond_timedwait(&cv, &lk, 1000);
+        plat_mutex_unlock(&lk);
     }
 }
 H(cellSpursEventFlagWait) { RET(ef_wait(ARG32(0), ARG32(1), ARG32(2), 1)); }
@@ -321,6 +353,10 @@ static s32 taskset_create(u32 spurs, u32 ts, u64 args, u32 size, u32 name) {
     plat_mutex_lock(&lk);
     Taskset *old = ts_find(ts);   // a taskset struct reused after shutdown
     if (old) old->addr = 0;
+    u32 used = 0;
+    for (Taskset *o = tasksets; o; o = o->next) if (o->addr && !o->shutdown && o->spurs == spurs) used |= 1u << o->wid;
+    if (used != ~0u) t->wid = __builtin_ctz(~used);
+    wr32(ts + 0x74, t->wid);
     t->next = tasksets;
     tasksets = t;
     plat_mutex_unlock(&lk);
@@ -356,7 +392,7 @@ H(cellSpursJoinTaskset) {
     plat_mutex_unlock(&lk);
     OK();
 }
-H(cellSpursGetTasksetId) { if (ARG32(1)) wr32(ARG32(1), 0); OK(); }
+H(cellSpursGetTasksetId) { if (ARG32(1)) wr32(ARG32(1), rd32(ARG32(0) + 0x74)); OK(); }
 H(cellSpursTasksetGetSpursAddress) { wr32(ARG32(1), (u32)rd64(ARG32(0) + 0x60)); OK(); }
 
 // ---------------------------------------------------------------- tasks (PPU side)
@@ -516,7 +552,8 @@ static s32 lfq_complete_push_pointer(u32 q, s32 pointer) {
         if (var6 != 0xFFFFFFFF) {
             if (!__atomic_compare_exchange_n(p3, &old3, nw3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
                 LOGE("[spurs] LFQueue 0x%x: push3 changed while signalling", q);
-            return send_signal((u32)rd64(q + 0x70), var6);
+            u32 owner = (u32)rd64(q + 0x70), ts = ts_find(owner) ? owner : ts_by_wid(owner, var6 >> 8);
+            return send_signal(ts, var6 & 0xFF);      // the SPU library records (workload id << 8) | task id
         }
         u16 now = be16(G + q + 0x30);
         if ((now & 0x1F) == ((now >> 10) & 0x1F) &&
