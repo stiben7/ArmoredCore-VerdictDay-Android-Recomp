@@ -70,6 +70,7 @@ void gfree(u32 addr);
 // ---- HLE / loader
 void hle_init(void);
 void spurs_register(void);   // spurs.c
+void savedata_register(void);   // savedata.c
 void spu_rt_init(void);      // spu_rt.c
 int  hle_resolve_imports(void);
 u32  hle_make_opd(u32 code, u32 toc);

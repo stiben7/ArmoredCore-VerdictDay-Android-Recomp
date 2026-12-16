@@ -779,6 +779,7 @@ void hle_init(void) {
     D(sceNpTrophyUnlockTrophy); D(cellUserInfoGetList); D(cellUserInfoGetStat);
     gcm_register();
     spurs_register();
+    savedata_register();
     sfo_load();
     // imports first, in table order, so import i has code address HLE_CODE_BASE + 4*i
     for (int i = 0; i < g_import_count; i++) {
