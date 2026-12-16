@@ -148,6 +148,15 @@
   Z/C L3/R3). `ACVD_PAD_SCRIPT="cross@20,start@31.5"` presses buttons (150 ms) at given seconds, for tests.
 - CellPadData: button[1] = 0x70 | len/2, [2]/[3] digital, [4..7] right x/y, left x/y, [8..19] pressures;
   len 8 / 20 (press mode) / 24 (sensor mode) from cellPadSetPortSetting.
-- After the install NOTICE (cross = OK on this EU build) the game copies USRDIR/bind/dvdbnd_layer0.bdt
-  (5.5 GB) to /dev_hdd0/game/BLES01898. Each 512 KB chunk is one taskset + one SPU task (image 01, ~0.4 ms);
-  the loop is paced by the game at one chunk per 1-3 frames (~10 MB/s), so the one-time install takes minutes.
+- After the install NOTICE (cross = OK on this EU build) the game copies USRDIR/bind/dvdbnd5_layer0.bhd and
+  dvdbnd_layer0.bdt (5.5 GB), unchanged, to /dev_hdd0/game/BLES01898_INSTALL, then writes USRDIR/install.dat (a UTF-16
+  build date) and reopens everything from there. The copy is not frame-paced: the same build took 26 s in one run and
+  ~25 min in another (cause of the slow run unknown; the drives read at 400+ MB/s).
+- Instant install (fs.c): writes to the installed bind/ files are dropped, the disc handle being copied from skips its
+  reads, and later reads of the installed files are served from the disc. The game copies even if the files already
+  exist, so an overlay alone is not enough. `ACVD_REAL_INSTALL=1` does the real copy.
+- cellGame: ContentPermit must return the directory of the last DataCheck (disc after BootCheck, /dev_hdd0/game/<dir>
+  for installed or just-created data, empty strings if absent) and write PARAM.SFO for created data. Always returning
+  the disc made the install end in "An error occurred while saving game data" and repeat on every boot.
+- Next stop: after the "recommended that you sign in" NOTICE the screen stays black; the game has called
+  cellNetCtlNetStartDialogLoadAsync (unimplemented) and presumably waits for its sysutil callback.

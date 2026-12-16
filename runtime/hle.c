@@ -270,43 +270,81 @@ static void sfo_load(void) {
     }
     LOGW("[game] %s (%s) version %s", sfo_title, sfo_id, sfo_app);
 }
+// What the next cellGameContentPermit refers to: the disc (after BootCheck) or a game-data directory (after DataCheck).
+// Game data counts as installed once its PARAM.SFO exists; ContentPermit writes it for data created this session.
+static char gd_dir[64];
+static int gd_exists, gd_created;
+static void gd_sfo_host(char *out, size_t n) {
+    char g[300];
+    snprintf(g, sizeof g, "/dev_hdd0/game/%s/PARAM.SFO", gd_dir);
+    path_to_host(g, out, n);
+}
+static int gd_write_sfo(void) {   // stand-in: the disc's PARAM.SFO (only its presence is checked)
+    char src[700], dst[700];
+    u8 b[8192];
+    snprintf(src, sizeof src, "%s/PS3_GAME/PARAM.SFO", g_disc_root);
+    gd_sfo_host(dst, sizeof dst);
+    FILE *f = fopen(src, "rb");
+    size_t n = 0;
+    if (f) { n = fread(b, 1, sizeof b, f); fclose(f); }
+    f = fopen(dst, "wb");
+    if (!f) { LOGE("[game] cannot write %s", dst); return -1; }
+    int ok = fwrite(b, 1, n, f) == n;
+    if (fclose(f)) ok = 0;
+    return ok ? 0 : -1;
+}
 H(cellGameBootCheck) {
+    gd_dir[0] = 0; gd_exists = gd_created = 0;
     wr32(ARG32(0), 1);  // CELL_GAME_GAMETYPE_DISC
     wr32(ARG32(1), 0);
     if (ARG32(2)) { wr32(ARG32(2), 40 << 20); wr32(ARG32(2) + 4, -1); wr32(ARG32(2) + 8, 0); }
     OK();
 }
-H(cellGamePatchCheck) { RET(0x8002cb24); }  // CELL_GAME_ERROR_NOTPATCH
+H(cellGamePatchCheck) { RET(0x8002cb27); }  // CELL_GAME_ERROR_NOTPATCH
 H(cellGameDataCheck) {
     if (ARG32(2)) { wr32(ARG32(2), 40 << 20); wr32(ARG32(2) + 4, -1); wr32(ARG32(2) + 8, 0); }
-    if (ARG32(0) == 1) { OK(); return; }  // disc
-    char g[300], h[700];
-    snprintf(g, sizeof g, "/dev_hdd0/game/%s", rdstr(ARG32(1)));
-    path_to_host(g, h, sizeof h);
-    FILE *f = NULL;
-    char t[720];
-    snprintf(t, sizeof t, "%s/PARAM.SFO", h);
-    f = fopen(t, "rb");
-    if (f) { fclose(f); OK(); } else RET(2);  // CELL_GAME_RET_NONE
+    if (ARG32(0) == 1) { gd_dir[0] = 0; OK(); return; }  // disc
+    snprintf(gd_dir, sizeof gd_dir, "%s", rdstr(ARG32(1)));
+    gd_created = 0;
+    char h[700];
+    gd_sfo_host(h, sizeof h);
+    FILE *f = fopen(h, "rb");
+    gd_exists = f != NULL;
+    if (f) fclose(f);
+    LOGI("[game] game data %s: %s", gd_dir, gd_exists ? "installed" : "not installed");
+    RET(gd_exists ? 0 : 2);  // CELL_GAME_RET_OK / CELL_GAME_RET_NONE
 }
-static int game_is_disc = 1;
 H(cellGameContentPermit) {
-    wrstr(ARG32(0), "/dev_bdvd/PS3_GAME");
-    wrstr(ARG32(1), "/dev_bdvd/PS3_GAME/USRDIR");
-    (void)game_is_disc;
+    char g[300];
+    if (!gd_dir[0]) {
+        wrstr(ARG32(0), "/dev_bdvd/PS3_GAME");
+        wrstr(ARG32(1), "/dev_bdvd/PS3_GAME/USRDIR");
+        OK(); return;
+    }
+    if (gd_created && gd_write_sfo() == 0) gd_exists = 1;
+    if (gd_exists) {
+        snprintf(g, sizeof g, "/dev_hdd0/game/%s", gd_dir);
+        wrstr(ARG32(0), g);
+        snprintf(g, sizeof g, "/dev_hdd0/game/%s/USRDIR", gd_dir);
+        wrstr(ARG32(1), g);
+    } else { wrstr(ARG32(0), ""); wrstr(ARG32(1), ""); }
+    gd_dir[0] = 0; gd_exists = gd_created = 0;
     OK();
 }
+H(cellGameSetParamString) { OK(); }
 H(cellGameCreateGameData) {
-    // (init*, tmp_contentInfoPath, tmp_usrdirPath) - create directly under dev_hdd0/game/<id>
+    // (init*, tmp_contentInfoPath, tmp_usrdirPath) - create directly under dev_hdd0/game/<dir>
+    if (!gd_dir[0]) { RET(0x8002cb22); return; }   // CELL_GAME_ERROR_FAILURE: no DataCheck before
     char g[300], h[700];
-    snprintf(g, sizeof g, "/dev_hdd0/game/%s", sfo_id);
+    snprintf(g, sizeof g, "/dev_hdd0/game/%s", gd_dir);
     path_to_host(g, h, sizeof h);
     char u[720];
     snprintf(u, sizeof u, "%s/USRDIR", h);
     fs_mkdirs_host(u);
     wrstr(ARG32(1), g);
-    snprintf(g, sizeof g, "/dev_hdd0/game/%s/USRDIR", sfo_id);
+    snprintf(g, sizeof g, "/dev_hdd0/game/%s/USRDIR", gd_dir);
     wrstr(ARG32(2), g);
+    gd_created = 1;
     OK();
 }
 H(cellGameGetParamInt) {
@@ -615,7 +653,7 @@ void hle_init(void) {
     D(cellAudioOutGetSoundAvailability); D(cellSysutilGetSystemParamInt); D(cellSysutilGetSystemParamString);
     D(cellSysutilGetBgmPlaybackStatus); D(cellSysCacheMount);
     D(cellGameBootCheck); D(cellGamePatchCheck); D(cellGameDataCheck); D(cellGameContentPermit); D(cellGameCreateGameData);
-    D(cellGameGetParamInt); D(cellGameGetParamString); D(cellGameGetSizeKB);
+    D(cellGameGetParamInt); D(cellGameGetParamString); D(cellGameGetSizeKB); D(cellGameSetParamString);
     D(cellFsOpen); D(cellFsRead); D(cellFsWrite); D(cellFsClose); D(cellFsLseek); D(cellFsStat); D(cellFsFstat);
     D(cellFsOpendir); D(cellFsReaddir); D(cellFsClosedir); D(cellFsMkdir); D(cellFsRmdir); D(cellFsUnlink); D(cellFsRename);
     D(cellFsFtruncate); D(cellFsGetFreeSize); D(cellFsSdataOpen); D(cellFsAioRead); D(cellFsAioWrite);

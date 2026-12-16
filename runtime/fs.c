@@ -43,7 +43,32 @@ int path_to_host(const char *g, char *out, size_t n) {
     return 0;
 }
 
-typedef struct { FILE *f; int is_dir; char path[600];
+// Instant install. The HDD install only copies USRDIR/bind/* from the disc, unchanged (5.5 GB), to get around the PS3's
+// slow Blu-ray drive. Instead, an installed file that is not on the HDD is read from the disc copy. The game copies even
+// if the files are already there, so while it does, writes to the installed file are dropped and the disc handle it
+// copies from skips its reads. ACVD_REAL_INSTALL=1 restores the real copy.
+static int disc_original(const char *g, char *d, size_t n) {   // host path of the disc file an installed file copies
+    static int real = -1;
+    if (real < 0) real = getenv("ACVD_REAL_INSTALL") != NULL;
+    if (real || strncmp(g, "/dev_hdd0/game/", 15)) return 0;
+    const char *rest = strstr(g, "/USRDIR/bind/");
+    if (!rest || !rest[13] || strstr(rest, "..")) return 0;
+    struct stat st;
+    snprintf(d, n, "%s/PS3_GAME%s", g_disc_root, rest);
+    return !stat(d, &st) && !(st.st_mode & S_IFDIR);
+}
+static void installed_from_disc(const char *g, char *h, size_t n) {
+    struct stat st;
+    char d[600];
+    if (strncmp(g, "/dev_hdd0/", 10) || !stat(h, &st)) return;
+    if (disc_original(g, d, sizeof d)) snprintf(h, n, "%s", d);
+}
+
+typedef struct Fd { FILE *f; int is_dir; char path[600];
+    int sink;            // install target: writes are dropped
+    struct Fd *src;      // sink only: the disc handle being copied from
+    volatile int skip;   // reads only move the position (contents are about to be dropped)
+    u64 serial;
 #ifdef _WIN32
     HANDLE dh; WIN32_FIND_DATAA fd; int first;
 #else
@@ -65,6 +90,35 @@ static s32 fd_new(Fd *f) {
 }
 static Fd *fd_get(s32 fd) { return (fd >= 3 && fd < MAX_FD) ? fds[fd] : NULL; }
 
+static u64 fd_serial;
+static int path_same(const char *a, const char *b) {   // equal, ignoring doubled slashes
+    for (;; a++, b++) {
+        while (*a == '/' && a[1] == '/') a++;
+        while (*b == '/' && b[1] == '/') b++;
+        if (*a != *b) return 0;
+        if (!*a) return 1;
+    }
+}
+
+// open an install target as a sink, paired with the most recent handle on the disc original
+static s32 open_sink(const char *path, const char *disc, s32 *fd) {
+    FILE *f = fopen(disc, "rb");
+    if (!f) return -1;
+    Fd *e = calloc(1, sizeof *e);
+    e->f = f;
+    e->sink = 1;
+    snprintf(e->path, sizeof e->path, "%s", disc);
+    fs_init();
+    plat_mutex_lock(&fslock);
+    for (int i = 3; i < MAX_FD; i++)
+        if (fds[i] && fds[i]->f && !fds[i]->sink && path_same(fds[i]->path, disc) && (!e->src || fds[i]->serial > e->src->serial)) e->src = fds[i];
+    if (e->src) e->src->skip = 1;
+    plat_mutex_unlock(&fslock);
+    *fd = fd_new(e);
+    LOGW("[fs] instant install: %s stays on the disc%s", path, e->src ? "" : " (copy source not found)");
+    return CELL_OK;
+}
+
 static s32 errno_to_cell(void) {
     switch (errno) {
     case ENOENT: return CELL_ENOENT;
@@ -85,6 +139,12 @@ static int host_is_dir(const char *h) {
 s32 fs_open(const char *path, s32 flags, s32 *fd) {
     char h[600];
     if (path_to_host(path, h, sizeof h)) return CELL_ENOENT;
+    char d[600];
+    if ((flags & 3) == 0) installed_from_disc(path, h, sizeof h);
+    else if ((flags & 01100) && disc_original(path, d, sizeof d)) {
+        remove(h);   // an older or partial real copy would otherwise shadow the disc file
+        if (open_sink(path, d, fd) == CELL_OK) return CELL_OK;
+    }
     if (host_is_dir(h)) return CELL_EISDIR;
     int acc = flags & 3, creat = flags & 0100, excl = flags & 0200, trunc = flags & 01000, app = flags & 02000;
     struct stat st;
@@ -94,9 +154,13 @@ s32 fs_open(const char *path, s32 flags, s32 *fd) {
     const char *mode = acc == 0 ? "rb" : (trunc || !exists) ? (acc == 1 ? "wb" : "w+b") : app ? "ab" : "r+b";
     FILE *f = fopen(h, mode);
     if (!f) { LOGW("[fs] open %s (%s) failed", path, h); return errno_to_cell(); }
+    fs_init();
     Fd *e = calloc(1, sizeof *e);
     e->f = f;
     snprintf(e->path, sizeof e->path, "%s", h);
+    plat_mutex_lock(&fslock);
+    e->serial = ++fd_serial;
+    plat_mutex_unlock(&fslock);
     *fd = fd_new(e);
     LOGI("[fs] open %s flags 0%o -> fd %d", path, flags, *fd);
     return CELL_OK;
@@ -106,18 +170,30 @@ s32 fs_read(s32 fd, u32 buf, u64 n, u64 *done) {
     Fd *e = fd_get(fd);
     if (!e || !e->f) return CELL_EBADF;
     mem_commit(buf, (u32)n);
+    if (e->skip) {
+        struct stat st;
+        u64 pos = (u64)ftello(e->f);
+        if (stat(e->path, &st)) return CELL_EIO;
+        *done = pos >= (u64)st.st_size ? 0 : (u64)st.st_size - pos < n ? (u64)st.st_size - pos : n;
+        return fseeko(e->f, (s64)(pos + *done), SEEK_SET) ? CELL_EIO : CELL_OK;
+    }
     *done = fread(G + buf, 1, n, e->f);
     return CELL_OK;
 }
 s32 fs_write(s32 fd, u32 buf, u64 n, u64 *done) {
     Fd *e = fd_get(fd);
     if (!e || !e->f) return CELL_EBADF;
+    if (e->sink) { *done = n; return fseeko(e->f, (s64)n, SEEK_CUR) ? CELL_EIO : CELL_OK; }
     *done = fwrite(G + buf, 1, n, e->f);
     return CELL_OK;
 }
 s32 fs_close(s32 fd) {
     Fd *e = fd_get(fd);
     if (!e) return CELL_EBADF;
+    plat_mutex_lock(&fslock);
+    if (e->sink && e->src) e->src->skip = 0;
+    for (int i = 3; i < MAX_FD; i++) if (fds[i] && fds[i]->src == e) fds[i]->src = NULL;
+    plat_mutex_unlock(&fslock);
     if (e->f) fclose(e->f);
 #ifdef _WIN32
     if (e->is_dir && e->dh != INVALID_HANDLE_VALUE) FindClose(e->dh);
@@ -171,6 +247,7 @@ s32 fs_rmdir(const char *p) {
 s32 fs_ftruncate(s32 fd, u64 size) {
     Fd *e = fd_get(fd);
     if (!e || !e->f) return CELL_EBADF;
+    if (e->sink) return CELL_OK;
     fflush(e->f);
 #ifdef _WIN32
     return _chsize_s(_fileno(e->f), (s64)size) ? CELL_EIO : CELL_OK;
@@ -197,6 +274,7 @@ s32 fs_stat(const char *p, u32 sb) {
     if (path_to_host(p, h, sizeof h)) return CELL_ENOENT;
     size_t l = strlen(h);
     while (l > 1 && (h[l - 1] == '/' || h[l - 1] == '\\')) h[--l] = 0;
+    installed_from_disc(p, h, sizeof h);
     if (stat(h, &st)) { LOGI("[fs] stat %s: not found", p); return CELL_ENOENT; }
     put_stat(sb, &st);
     return CELL_OK;
