@@ -116,13 +116,13 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
     out[0] = 0;
     static const char *inputs[16] = {"wpos", "v1", "v2", "v5.xxxx", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
                                      "v15", "v6", "facing", "vec4(0.0)"};
-    for (int n = 1; n < 16; n++) bp(&b, "in vec4 v%d;\n", n);
+    for (int n = 1; n < 16; n++) bp(&b, "layout(location = %d) in vec4 v%d;\n", n, n);
     bp(&b, "layout(location = 0) out vec4 ocol0;\nlayout(location = 1) out vec4 ocol1;\n"
            "layout(location = 2) out vec4 ocol2;\nlayout(location = 3) out vec4 ocol3;\n");
-    bp(&b, "uniform vec4 fc[%u];\nuniform vec4 tex_scale[16];\nuniform vec4 fp_alpha;   // x: func (0 = off), y: ref\n",
+    bp(&b, RSX_DRAW_BLOCK "  vec4 fc[%u];\n};\n",
        info->nconst ? info->nconst : 1);
     for (u32 u = 0; u < 16; u++)
-        if (info->tex_mask >> u & 1) bp(&b, "uniform %s tex%u;\n", tex_sampler(tex_dims, u), u);
+        if (info->tex_mask >> u & 1) bp(&b, "layout(set = 0, binding = %u) uniform %s tex%u;\n", 2 + u, tex_sampler(tex_dims, u), u);
     bp(&b, "//REGS\nvec4 wpos; vec4 facing;\n");
     bp(&b, "uint pk(vec4 v, float lo, float hi, float sc) { uvec4 u = uvec4(clamp(v, lo, hi) * sc + (lo < 0.0 ? 0.0 : 0.5));\n"
            "  return (u.x & 255u) | ((u.y & 255u) << 8) | ((u.z & 255u) << 16) | ((u.w & 255u) << 24); }\n"

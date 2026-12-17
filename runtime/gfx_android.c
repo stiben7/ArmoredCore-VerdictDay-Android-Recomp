@@ -1,20 +1,20 @@
-// Android EGL + OpenGL ES 3.2 surface. The GL context lives on the RSX thread; the activity thread hands windows over
-// with gfx_android_set_window(). While there is no window (app in background) the context stays on a 1x1 pbuffer.
+// Android window + Vulkan loader. The activity thread hands windows over with gfx_android_set_window(); the RSX thread picks
+// them up between frames. A custom Adreno driver (Turnip) unpacked by GameActivity is opened with libadrenotools:
+// ACVD_DRIVER_DIR / ACVD_DRIVER_NAME, otherwise the system's driver is used.
 #ifdef __ANDROID__
-#include "gl_api.h"
+#include "gfx_vk.h"
 #include "rt.h"
-#include <EGL/egl.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *want, *have;   // requested by the activity / used by the surface
-static int running;                  // the RSX thread has a context and will follow window changes
-static EGLDisplay dpy;
-static EGLConfig cfg;
-static EGLContext ctx;
-static EGLSurface surf = EGL_NO_SURFACE, pbuf = EGL_NO_SURFACE;
+static int running;                  // the RSX thread follows window changes
 
 // Activity thread. Returns only once the RSX thread has let go of the old window (it is destroyed after we return).
 void gfx_android_set_window(ANativeWindow *w) {
@@ -32,57 +32,67 @@ void gfx_android_set_window(ANativeWindow *w) {
     if (old) ANativeWindow_release(old);
 }
 
-// RSX thread, lock held
-static void follow_window(void) {
-    if (have == want) return;
-    eglMakeCurrent(dpy, pbuf, pbuf, ctx);
-    if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
-    surf = EGL_NO_SURFACE;
-    have = want;
-    if (have) {
-        surf = eglCreateWindowSurface(dpy, cfg, have, NULL);
-        if (surf == EGL_NO_SURFACE || !eglMakeCurrent(dpy, surf, surf, ctx)) LOGE("[gfx] window surface failed: 0x%x", eglGetError());
-        eglSwapInterval(dpy, 0);   // the game paces itself on vblank / flip
-        LOGW("[gfx] window %dx%d", ANativeWindow_getWidth(have), ANativeWindow_getHeight(have));
-    }
-    pthread_cond_broadcast(&changed);
+static void *open_driver(void) {
+    const char *dir = getenv("ACVD_DRIVER_DIR"), *name = getenv("ACVD_DRIVER_NAME");
+    if (!dir || !name) return NULL;
+    Dl_info self = {0};
+    if (!dladdr((void *)open_driver, &self) || !self.dli_fname) return NULL;
+    char hooks[600], d[600];
+    snprintf(hooks, sizeof hooks, "%s", self.dli_fname);
+    char *e = strrchr(hooks, '/');
+    if (!e) return NULL;
+    e[1] = 0;
+    snprintf(d, sizeof d, "%s/", dir);
+    void *(*open)(int, int, const char *, const char *, const char *, const char *, const char *, void **) = NULL;
+    void *tools = dlopen("libadrenotools.so", RTLD_NOW);
+    if (tools) *(void **)&open = dlsym(tools, "adrenotools_open_libvulkan");
+    void *lib = open ? open(RTLD_NOW, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, hooks, d, name, NULL, NULL) : NULL;
+    if (lib) LOGW("[gfx] custom driver %s%s", d, name);
+    else { const char *err = dlerror(); LOGE("[gfx] custom driver %s%s can't be opened (%s), using the system's", d, name, err ? err : "no details"); }
+    return lib;
 }
 
-int glplat_init(int width, int height) {
+PFN_vkGetInstanceProcAddr vkplat_init(int width, int height, const char **ext) {
     (void)width; (void)height;
-    dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (!eglInitialize(dpy, NULL, NULL)) return -1;
-    const EGLint ca[] = {EGL_RENDERABLE_TYPE, 0x40 /* ES3 */, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
-                         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
-    EGLint n = 0;
-    if (!eglChooseConfig(dpy, ca, &cfg, 1, &n) || n < 1) { LOGE("[gfx] no EGL config"); return -1; }
-    const EGLint xa[] = {0x3098 /* major */, 3, 0x30FB /* minor */, 2, EGL_NONE};
-    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xa);
-    if (ctx == EGL_NO_CONTEXT) { LOGE("[gfx] no ES 3.2 context: 0x%x", eglGetError()); return -1; }
-    const EGLint pa[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
-    pbuf = eglCreatePbufferSurface(dpy, cfg, pa);
-    if (!eglMakeCurrent(dpy, pbuf, pbuf, ctx)) { LOGE("[gfx] eglMakeCurrent: 0x%x", eglGetError()); return -1; }
+    void *lib = open_driver();
+    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW);
+    if (!lib) return NULL;
+    *ext = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
     pthread_mutex_lock(&lock);
     running = 1;
-    follow_window();
     pthread_mutex_unlock(&lock);
-    return 0;
+    return (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
 }
 
-void *glplat_proc(const char *name) { return (void *)eglGetProcAddress(name); }
-int glplat_is_es(void) { return 1; }
-
-void glplat_present(void) {
-    if (surf != EGL_NO_SURFACE) eglSwapBuffers(dpy, surf);
+int vkplat_window_changed(void) {
     pthread_mutex_lock(&lock);
-    follow_window();
+    int r = have != want;
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+int vkplat_surface(VkInstance inst, PFN_vkGetInstanceProcAddr gipa, VkSurfaceKHR *out) {
+    int r = -1;
+    pthread_mutex_lock(&lock);
+    have = want;
+    if (have) {
+        VkAndroidSurfaceCreateInfoKHR i = {VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+        i.window = have;
+        PFN_vkCreateAndroidSurfaceKHR f = (PFN_vkCreateAndroidSurfaceKHR)gipa(inst, "vkCreateAndroidSurfaceKHR");
+        r = f && f(inst, &i, NULL, out) == VK_SUCCESS ? 0 : -1;
+        LOGW("[gfx] window %dx%d%s", ANativeWindow_getWidth(have), ANativeWindow_getHeight(have), r ? ": no surface" : "");
+    }
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+void vkplat_size(int *w, int *h) {
+    pthread_mutex_lock(&lock);
+    *w = have ? ANativeWindow_getWidth(have) : 0;
+    *h = have ? ANativeWindow_getHeight(have) : 0;
     pthread_mutex_unlock(&lock);
 }
 
-void glplat_size(int *w, int *h) {
-    EGLint a = 1, b = 1;
-    if (surf != EGL_NO_SURFACE) { eglQuerySurface(dpy, surf, EGL_WIDTH, &a); eglQuerySurface(dpy, surf, EGL_HEIGHT, &b); }
-    *w = a;
-    *h = b;
-}
+void vkplat_pump(void) {}
 #endif

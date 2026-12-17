@@ -218,10 +218,9 @@ int rsx_vp_translate(const u32 *ucode, u32 start, char *out, size_t cap, u32 *in
 
     for (int n = 0; n < 16; n++)
         if (inputs >> n & 1) bp(&b, "layout(location = %d) in vec4 in%d;\n", n, n);
-    bp(&b, "layout(std140) uniform VPConst { vec4 vc[468]; };\n"
-           "vec4 vci(int i) { i &= 511; return i < 468 ? vc[i] : vec4(0.0); }\nuniform vec4 vp_scale;\nuniform vec4 vp_offset;\nuniform vec4 vp_window;\n"
-           "uniform uint branch_bits;\n");
-    for (int n = 1; n < 16; n++) bp(&b, "out vec4 v%d;\n", n);
+    bp(&b, "layout(std140, set = 0, binding = 0) uniform VPConst { vec4 vc[468]; };\n" RSX_DRAW_BLOCK "};\n"
+           "vec4 vci(int i) { i &= 511; return i < 468 ? vc[i] : vec4(0.0); }\n#define branch_bits vp_branch.x\n");
+    for (int n = 1; n < 16; n++) bp(&b, "layout(location = %d) out vec4 v%d;\n", n, n);
     bp(&b, "float rcc(float x) { float r = 1.0 / x; float s = sign(r); r = abs(r);\n"
            "  return s * clamp(r, 5.42101e-20, 1.884467e19); }\n"
            "vec4 vexp(float x) { float f = floor(x); return vec4(exp2(f), x - f, exp2(x), 1.0); }\n"
@@ -251,7 +250,7 @@ int rsx_vp_translate(const u32 *ucode, u32 start, char *out, size_t cap, u32 *in
     // outputs: viewport transform in homogeneous form, window -> normalized device coordinates
     bp(&b, "  vec4 p = o[0];\n"
            "  vec3 w = p.xyz * vp_scale.xyz + vp_offset.xyz * p.w;\n"
-           "  gl_Position = vec4(w.x * vp_window.x - p.w, w.y * vp_window.y - p.w, w.z * 2.0 - p.w, p.w);\n");
+           "  gl_Position = vec4(w.x * vp_window.x - p.w, w.y * vp_window.y - p.w, w.z, p.w);\n  gl_PointSize = max(o[6].x, 1.0);\n");
     for (int n = 1; n < 16; n++) bp(&b, "  v%d = o[%d];\n", n, n);
     bp(&b, "}\n");
     return b.n + 1 >= cap ? -1 : 0;

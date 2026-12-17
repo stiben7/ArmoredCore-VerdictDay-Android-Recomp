@@ -1,7 +1,11 @@
-// RSX shader microcode -> GLSL translators (body only; the backend adds the #version / precision header).
+// RSX shader microcode -> Vulkan GLSL translators (body only; the backend adds the #version line).
 #pragma once
 #include "rt.h"
 #include <stddef.h>
+
+// Uniforms, set 0: binding 0 = vertex program constants, 1 = values of the draw (fp_alpha x: func, 0 = off, y: ref), 2.. = texture units.
+#define RSX_DRAW_BLOCK "layout(std140, set = 0, binding = 1) uniform Draw {\n  vec4 vp_scale; vec4 vp_offset; vec4 vp_window; vec4 fp_alpha; uvec4 vp_branch;\n  vec4 tex_scale[16];\n"
+typedef struct { float vp_scale[4], vp_offset[4], vp_window[4], fp_alpha[4]; u32 vp_branch[4]; float tex_scale[16][4]; } RsxDrawBlock;   // + float fc[][4]
 
 // Vertex program: start = TRANSFORM_PROGRAM_START. in_mask: inputs read (bit n = attribute n); ninsn: span.
 // Outputs: varyings v1..v15 (= RSX output registers 1..15); position goes through the viewport transform

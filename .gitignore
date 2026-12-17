@@ -25,3 +25,4 @@ gen/
 __pycache__/
 ref/
 run/
+third_party/
