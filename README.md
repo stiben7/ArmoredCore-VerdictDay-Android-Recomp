@@ -11,10 +11,9 @@ system libraries, RSX GPU and lv2 kernel with native implementations.
 
 ## Status
 
-Early: the main CPU code and the SPU programs are recompiled, and the PC test build boots through
-engine start-up, resolution and display setup and the first SPURS task sets (texture uploads run on
-recompiled SPU code). The game does **not** run yet: nothing is drawn, and the SPURS job queue /
-lock-free queue that feed the remaining SPU workers are not implemented.
+Playable in parts, not finished. The PC test build gets through the menus, the garage and into mission 01,
+drawn with Vulkan. An Android APK builds; an earlier OpenGL build ran on the Odin 2 Portal with very slow
+gameplay, and the Vulkan build has not been tried on the device yet.
 
 | Step | State |
 | --- | --- |
@@ -27,16 +26,17 @@ lock-free queue that feed the remaining SPU workers are not implemented.
 | ELF loader, threads, lv2 syscalls (sync objects, memory, fs, time) | done for boot (`runtime/`) |
 | HLE of PRX modules | partial: sysPrxForUser, cellFs, cellGame, cellSysutil, cellGcmSys, cellAudio (clock), pads, rtc, cellSpurs (tasks) |
 | SDATA decryption (script archive, licenses) | done (`tools/unsdat.py`) |
-| RSX (cellGcm command buffers) → Vulkan | not started |
-| Data archives (FromSoftware BHD5/BDT) | not started |
-| Android APK, input, audio | not started |
+| RSX (cellGcm command buffers) → Vulkan 1.3 | menus, garage, mission 01; volume textures and inline vertex arrays missing |
+| Android APK, input, keyboard | builds and runs; custom Adreno driver loading not yet tried on the device |
+| Movies | not decoded |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the plan and
 [docs/FINDINGS.md](docs/FINDINGS.md) for what has been learned about the executable.
 
 ## Getting started (your own disc dump)
 
-Requirements: Python 3.13+ with `pycryptodome`, Android NDK, optionally Ghidra 12.x and MSVC Build Tools (host tests).
+Requirements: Python 3.13+ with `pycryptodome` and `Pillow`, Android NDK and SDK, CMake and Ninja, MSVC Build Tools
+(PC test build), optionally Ghidra 12.x. The renderer needs Vulkan 1.3.
 
 1. Mount your ISO (or use your extracted disc folder).
 2. Get the decryption key table: download RPCS3's `rpcs3/Crypto/key_vault.cpp` into `keys/`
@@ -58,10 +58,14 @@ Requirements: Python 3.13+ with `pycryptodome`, Android NDK, optionally Ghidra 1
    tests/build_host.sh
    build/acvd_host.exe game/EBOOT.elf <disc> run/hdd0 run/sdata     # ACVD_LOG=0..3 for detail
    ```
-   On Android, `./build.sh` also produces `build/acvd-arm64` with the same arguments.
-6. Optional: differential tests on the PC (needs MSVC Build Tools for the host build):
+   `tools/build_deps.sh host|android` (run by the build scripts when needed) fetches and builds glslang and
+   libadrenotools in `third_party/`.
+6. Android app: `ICON_SRC=<disc>/PS3_GAME/ICON0.PNG ./build_apk.sh` -> `build/apk/acvd.apk`. It contains code
+   generated from your game: keep it to yourself. Put `EBOOT.elf`, `disc/`, `sdata/` in the app's files folder.
+   An Adreno driver package (e.g. Turnip, `.adpkg.zip`) saved there as `driver.zip` replaces the system's.
+7. Optional: differential tests on the PC (needs MSVC Build Tools for the host build):
    `python tests/difftest.py game/EBOOT.elf 300 1` (PPU) and `python tests/spu_difftest.py 200` (SPU)
-7. Optional: Ghidra cross-check, `bash analysis/import.sh game/EBOOT.elf` (slow).
+8. Optional: Ghidra cross-check, `bash analysis/import.sh game/EBOOT.elf` (slow).
 
 ## Legal
 

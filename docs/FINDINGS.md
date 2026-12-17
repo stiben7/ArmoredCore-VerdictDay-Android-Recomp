@@ -133,10 +133,11 @@
 - `rsx_vp.c` / `rsx_fp.c` translate RSX vertex/fragment microcode to GLSL. FP words are halfword-swapped;
   an instruction that reads a constant is followed by a 16-byte constant slot. IFE/LOOP/REP targets are
   `offset >> 2` in slot units. VP constants live in a uniform block (Adreno only guarantees 256 vertex vec4s).
-- `gfx_gl.c` (GL 4.3 core / GLES 3.2): render targets keyed by surface offset; rows kept in RSX order
-  (row 0 = top), flipped on present, front-face winding inverted. Textures decoded on the CPU to RGBA8
-  (Morton de-swizzle, DXT1/3/5, remap applied), cached by address/format plus a sampled checksum.
-  Vertex attributes are converted to float4 on the CPU (big-endian source).
+- `gfx_vk.c` (Vulkan 1.3, dynamic rendering): render targets keyed by surface offset, row 0 = top like guest
+  memory. Textures: DXT passed to the GPU, others decoded on the CPU; remap done by the image view. Vertex
+  attributes keep their PS3 type where Vulkan has it (byte-swapped), and models in video memory stay converted
+  from frame to frame in blocks of 512 vertices. SPIR-V (glslang) and the pipeline cache are saved under run/.
+- Blend equation 0x8006 (ADD) has bit 0 clear: do not use low bits of it as flags.
 - Env: `ACVD_GFX=0` disables, `ACVD_DUMP_FRAMES=N` writes run/frames/*.bmp, `ACVD_DUMP_SHADERS=1` keeps GLSL.
 - First run: the autosave CAUTION screen and the install NOTICE render correctly (2D UI; 4 programs).
   The game then waits for the OK button: pad input is next.

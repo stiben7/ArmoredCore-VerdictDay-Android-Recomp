@@ -3,12 +3,24 @@ package io.github.stiben7.acvdrecomp;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.os.Bundle;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.util.Log;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** NativeActivity plus the one thing native code cannot do well: text entry with the Android keyboard. */
 public class GameActivity extends NativeActivity {
@@ -18,6 +30,7 @@ public class GameActivity extends NativeActivity {
     private AlertDialog dialog;
 
     @Override protected void onCreate(Bundle b) {
+        addDriver();   // before super: it starts the native code
         super.onCreate(b);
         hideBars();
     }
@@ -31,6 +44,41 @@ public class GameActivity extends NativeActivity {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
             | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+
+    /*
+     * A driver package (.adpkg.zip, such as Turnip) saved as driver.zip next to EBOOT.elf replaces the system's Vulkan
+     * driver. Drivers can only be opened from internal storage, so it is unpacked there first.
+     */
+    private void addDriver() {
+        File data = null;
+        File[] all = getExternalFilesDirs(null);
+        for (int k = all.length - 1; k >= 0 && data == null; k--)
+            if (all[k] != null && new File(all[k], "EBOOT.elf").isFile()) data = all[k];
+        if (data == null) return;
+        File zip = new File(data, "driver.zip"), dir = new File(getFilesDir(), "driver");
+        if (!zip.isFile()) return;
+        try {
+            String id = zip.length() + " " + zip.lastModified();
+            File done = new File(dir, "unpacked");
+            if (!done.isFile() || !id.equals(new String(Files.readAllBytes(done.toPath())))) {
+                dir.mkdirs();
+                try (ZipInputStream z = new ZipInputStream(new FileInputStream(zip))) {
+                    for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                        if (e.isDirectory()) continue;
+                        File out = new File(dir, new File(e.getName()).getName());   // the package is flat: no paths
+                        Files.copy(z, out.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+                Files.write(done.toPath(), id.getBytes());
+            }
+            JSONObject meta = new JSONObject(new String(Files.readAllBytes(new File(dir, "meta.json").toPath())));
+            Os.setenv("ACVD_DRIVER_DIR", dir.getPath(), true);
+            Os.setenv("ACVD_DRIVER_NAME", meta.getString("libraryName"), true);
+            Log.i("acvd", "driver: " + meta.optString("name"));
+        } catch (IOException | JSONException | ErrnoException e) {
+            Log.e("acvd", "driver.zip can't be used", e);
+        }
     }
 
     // called from native code on any thread
