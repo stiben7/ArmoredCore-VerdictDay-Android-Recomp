@@ -16,6 +16,7 @@ static int in_begin;
 static u32 *inline_buf;
 static u32 inline_cap;
 static int gfx_on = -1;
+void rsx_sync(void) { if (gfx_on > 0) gfx_sync(); }
 static u64 n_draws, n_clears;
 
 extern u32 gcm_io_ea(void);
@@ -77,11 +78,34 @@ static void scaled_image(void) {
     if (gfx_on > 0) gfx_copy(&d, &s, x1 - x0, y1 - y0, bpp, du, dv);
 }
 
+// NV0039 memory to memory copy (0x2000): rows of bytes, e.g. a finished render target from video to main memory
+static void memory_copy(void) {
+    u32 iloc = dma_loc(rsx_reg[0x2184 >> 2]), oloc = dma_loc(rsx_reg[0x2188 >> 2]), ioff = rsx_reg[0x230C >> 2], ooff = rsx_reg[0x2310 >> 2];
+    s32 ip = (s32)rsx_reg[0x2314 >> 2], op = (s32)rsx_reg[0x2318 >> 2];
+    u32 len = rsx_reg[0x231C >> 2], rows = rsx_reg[0x2320 >> 2], fmt = rsx_reg[0x2324 >> 2], is = fmt & 0xFF, os = (fmt >> 8) & 0xFF;
+    static int logged;
+    if (logged++ < 12) LOGI("[rsx] memory copy %u:0x%x pitch %d -> %u:0x%x pitch %d, %u bytes x %u, format 0x%x", iloc, ioff, ip, oloc, ooff, op, len, rows, fmt);
+    if (is <= 1 && os <= 1) {
+        RsxImg s = {iloc, ioff, (u32)ip, 0, 0}, d = {oloc, ooff, (u32)op, 0, 0};
+        if (rows == 1) s.pitch = d.pitch = len;
+        if (gfx_on > 0 && !(len & 3) && s.pitch >= len && d.pitch >= len && (gfx_on_surface(&s, len / 4, rows) || gfx_on_surface(&d, len / 4, rows))) {
+            gfx_copy(&d, &s, len / 4, rows, 4, 1 << 20, 1 << 20);
+            return;
+        }
+    }
+    u32 in = rsx_ea(iloc, ioff), out = rsx_ea(oloc, ooff);
+    for (u32 y = 0; y < rows; y++, in += ip, out += op) {
+        if (is <= 1 && os <= 1) memmove(G + out, G + in, len);
+        else for (u32 x = 0; x < len; x++) G[out + x * os] = G[in + x * is];
+    }
+}
+
 // one method write; called by the FIFO thread for every data word of every packet
 void rsx_method(u32 m, u32 a) {
     if (gfx_on < 0) gfx_on = gfx_init() == 0;
     if (m < 0x10000) rsx_reg[m >> 2] = a;
 
+    if (m == 0x2328) { memory_copy(); return; }   // BUFFER_NOTIFY starts the copy
     if (m >= NV4097_SET_TRANSFORM_PROGRAM && m < NV4097_SET_TRANSFORM_PROGRAM + 0x80) {
         rsx_vp_ucode[vp_cursor++ & (512 * 4 - 1)] = a;
         rsx_vp_ucode_gen++;

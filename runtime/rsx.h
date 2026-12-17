@@ -76,8 +76,11 @@ enum {
 int  gfx_init(void);                                   // 0 = ok, the backend is active
 // 2D engine copy (bpp 2 or 4; du/dv = source step per destination pixel, 12.20 fixed). ea = guest address, loc 0 = video memory.
 typedef struct { u32 loc, off, pitch, x, y; } RsxImg;
+int  gfx_on_surface(const RsxImg *i, u32 w, u32 h);       // is this part of a render target?
 void gfx_copy(const RsxImg *dst, const RsxImg *src, u32 w, u32 h, u32 bpp, u32 du, u32 dv);
 void gfx_clear(u32 mask);                              // CLEAR_SURFACE argument
+void rsx_sync(void);
+void gfx_sync(void);                                  // before a label or reference is written: pictures the CPU may read
 void gfx_draw(const RsxDraw *d);
 void gfx_flip(u32 buffer_offset, u32 pitch, u32 width, u32 height);   // display buffer in local memory
 void gfx_shutdown(void);

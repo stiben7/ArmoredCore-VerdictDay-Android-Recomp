@@ -136,7 +136,7 @@ static void *rsx_thread(void *arg) {
         for (u32 i = 0; i < count; i++) {
             u32 m = ninc ? method : method + 4 * i, a = rd32(off_to_ea(get + 4 + 4 * i));
             switch (m) {
-            case 0x0050: wr32(GCM_CTRL + 8, a); break;            // SET_REFERENCE
+            case 0x0050: rsx_sync(); wr32(GCM_CTRL + 8, a); break;            // SET_REFERENCE
             case 0x0064: sema_off = a; break;                       // SEMAPHORE_OFFSET
             case 0x0068: {                                          // SEMAPHORE_ACQUIRE
                 // the real RSX blocks here until the PPU or an SPU releases the label; never skip ahead
@@ -153,10 +153,10 @@ static void *rsx_thread(void *arg) {
                 prof_add(1, t0, sema_off);
                 break;
             }
-            case 0x006C: wr32(GCM_LABELS + sema_off, a); break;    // SEMAPHORE_RELEASE
+            case 0x006C: rsx_sync(); wr32(GCM_LABELS + sema_off, a); break;    // SEMAPHORE_RELEASE
             case 0x1D6C: sema4097 = a; break;
-            case 0x1D70: wr32(GCM_LABELS + sema4097, (a & 0xFF00FF00) | ((a & 0xFF) << 16) | ((a >> 16) & 0xFF)); break;
-            case 0x1D74: wr32(GCM_LABELS + sema4097, a); break;
+            case 0x1D70: rsx_sync(); wr32(GCM_LABELS + sema4097, (a & 0xFF00FF00) | ((a & 0xFF) << 16) | ((a >> 16) & 0xFF)); break;
+            case 0x1D74: rsx_sync(); wr32(GCM_LABELS + sema4097, a); break;
             case 0xFEAC: { u64 t0 = plat_usec(); rsx_flip(a); do_flip(c, a); prof_add(3, t0, a); prof_report(); break; }         // GCM_FLIP_COMMAND
             default: rsx_method(m, a); break;
             }

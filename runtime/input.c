@@ -78,6 +78,7 @@ static void *ctl_main(void *path) {
             else if (!strcmp(w, "stacks")) plat_dump_stacks();
             else if (!strcmp(w, "spu")) spu_dump_all("run");
             else if (!strcmp(w, "draws")) { extern volatile int gfx_list; gfx_list = 1; }
+            else if (!strcmp(w, "fpedit")) { extern volatile int gfx_fpedit; gfx_fpedit = 1; }
             else if (!strcmp(w, "trace")) thread_trace_main(200, "run/trace.tsv");
             else if (!strncmp(w, "log:", 4)) g_log_level = atoi(w + 4);
             else if (!strncmp(w, "stick:", 6)) {   // stick:lx,ly,rx,ry,ms  (0..255, middle 128)

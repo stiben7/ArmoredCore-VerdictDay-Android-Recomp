@@ -41,11 +41,15 @@ static u32 ubo_gen = ~0u;
 #define GL_PRIMITIVE_RESTART_FIXED_INDEX 0x8D69
 
 typedef struct {
-    u32 off, w, h, fmt;      // fmt: RSX color format (or 0x100 | depth format for depth surfaces)
+    u32 off, w, h, fmt;      // off: offset, | 1 << 31 in main memory; fmt: RSX color format (or 0x100 | depth format for depth surfaces)
     GLuint tex;
     u64 used;
+    u32 pitch;               // in guest memory; 0 = swizzled
+    int dirty;               // in main memory and drawn to since gfx_sync
+    u64 mem;                 // color: surf_mem() when it was drawn
 } Surf;
-#define MAX_SURF 128
+static int any_dirty;
+#define MAX_SURF 512   // reflection cubes are drawn once and used for minutes: do not let them fall out
 static Surf surfs[MAX_SURF];
 static u64 use_clock;
 static GLuint cur_att[5];
@@ -59,6 +63,15 @@ static GLenum surf_ifmt(u32 fmt, GLenum *f, GLenum *t) {
     }
 }
 
+// Rendering never reaches guest video memory here, so when the memory below a target changes, the game has loaded
+// something else there and the target is gone.
+static u64 surf_mem(const Surf *s) {
+    u64 sum = 1469598103934665603ull;
+    u32 ea = rsx_ea(s->off >> 31, s->off & 0x7FFFFFFF), bpp = s->fmt == 0xB ? 8 : s->fmt == 0xC ? 16 : 4, pitch = s->pitch ? s->pitch : s->w * bpp;
+    for (u32 k = 0; k < 64; k++) { sum ^= rd32(ea + (s->h * k / 64) * pitch + (s->w * ((k * 37) & 63) / 64) * bpp); sum *= 1099511628211ull; }
+    return sum;
+}
+
 static Surf *surf_get(u32 off, u32 w, u32 h, u32 fmt) {
     Surf *hit = NULL, *lru = &surfs[0];
     for (int k = 0; k < MAX_SURF; k++) {
@@ -70,6 +83,7 @@ static Surf *surf_get(u32 off, u32 w, u32 h, u32 fmt) {
     if (!hit) {
         if (lru->tex) { memset(cur_att, 0xFF, sizeof cur_att); glDeleteTextures(1, &lru->tex); }
         hit = lru;
+        memset(hit, 0, sizeof *hit);
         hit->off = off; hit->w = w; hit->h = h; hit->fmt = fmt;
         GLenum f, t, ifmt = surf_ifmt(fmt, &f, &t);
         glGenTextures(1, &hit->tex);
@@ -78,7 +92,7 @@ static Surf *surf_get(u32 off, u32 w, u32 h, u32 fmt) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        LOGI("[gfx] surface %s @0x%x %ux%u fmt 0x%x", fmt & 0x100 ? "depth" : "color", off, w, h, fmt);
+        LOGI("[gfx] surface %s @0x%x %ux%u fmt 0x%x%s", fmt & 0x100 ? "depth" : "color", off & 0x7FFFFFFF, w, h, fmt, off >> 31 ? " in main memory" : "");
     }
     hit->used = ++use_clock;
     return hit;
@@ -91,6 +105,14 @@ static Surf *surf_find(u32 off, u32 depth, u32 w, u32 h) {
     for (int k = 0; k < MAX_SURF; k++) {
         Surf *s = &surfs[k];
         if (!s->tex || (s->fmt & 0x100) != depth || s->off != off) continue;
+        if (!depth && s->mem != surf_mem(s)) {
+            static u32 n;
+            if (n++ < 20) LOGI("[gfx] surface 0x%x %ux%u dropped, its memory was written", s->off, s->w, s->h);
+            memset(cur_att, 0xFF, sizeof cur_att);
+            glDeleteTextures(1, &s->tex);
+            s->tex = 0;
+            continue;
+        }
         int m = s->w == w && s->h == h;
         if (!best || m > fit || (m == fit && s->used > best->used)) { best = s; fit = m; }
     }
@@ -145,7 +167,17 @@ static int bind_targets(void) {
     GLuint att[5] = {0};
     GLenum bufs[4];
     for (u32 k = 0; k < 4; k++) {
-        if (k < n) { att[k] = surf_get(REG(offreg[list[k]]), w, h, cfmt)->tex; bufs[k] = GL_COLOR_ATTACHMENT0 + k; }
+        if (k < n) {
+            static const u32 dreg[4] = {NV4097_SET_CONTEXT_DMA_COLOR_A, NV4097_SET_CONTEXT_DMA_COLOR_B,
+                                        NV4097_SET_CONTEXT_DMA_COLOR_C, NV4097_SET_CONTEXT_DMA_COLOR_D};
+            u32 loc = REG(dreg[list[k]]) & 1;   // 0xFEED0001 = main memory
+            Surf *s = surf_get(REG(offreg[list[k]]) | loc << 31, w, h, cfmt);
+            static const u32 preg[4] = {NV4097_SET_SURFACE_PITCH_A, NV4097_SET_SURFACE_PITCH_B, NV4097_SET_SURFACE_PITCH_C, NV4097_SET_SURFACE_PITCH_D};
+            s->pitch = ((fmt >> 8) & 15) == 2 ? 0 : REG(preg[list[k]]);
+            if (loc) s->dirty = any_dirty = 1;
+            if (memcmp(&s->tex, &cur_att[k], sizeof(GLuint))) s->mem = surf_mem(s);
+            att[k] = s->tex; bufs[k] = GL_COLOR_ATTACHMENT0 + k;
+        }
         else bufs[k] = GL_NONE;
     }
     if (zfmt) att[4] = surf_get(REG(NV4097_SET_SURFACE_ZETA_OFFSET), w, h, 0x100 | zfmt)->tex;
@@ -180,7 +212,13 @@ static void set_scissor(void) {
     glScissor(x, y, w, h);
 }
 
+// ACVD_LIST_TARGET=offset: list the draws into that color target, like the control word "draws"
+volatile int gfx_list;
+static u32 list_target;
+static int listing(void) { return gfx_list == 2 || (list_target && REG(NV4097_SET_SURFACE_COLOR_AOFFSET) == list_target); }
+
 void gfx_clear(u32 mask) {
+    if (listing()) LOGW("[draw] clear mask 0x%x color 0x%x target 0x%x", mask, REG(NV4097_SET_COLOR_CLEAR_VALUE), REG(NV4097_SET_SURFACE_COLOR_AOFFSET));
     if (!bind_targets()) return;
     set_scissor();
     GLbitfield bits = 0;
@@ -256,7 +294,34 @@ static u64 fnv(const void *p, size_t n, u64 h) {
 
 static char vsrc[1 << 18], fsrc[1 << 18];
 
+// Shader debugging, control word "fpedit": build all programs again. run/edit_<fkey>.txt holds GLSL that is put into that
+// fragment program: "@N" on the first line = before slot N, otherwise after the whole program.
+volatile int gfx_fpedit;
+static void edit_fs(u64 fkey) {
+    char path[64], txt[4096];
+    snprintf(path, sizeof path, "run/edit_%016llx.txt", (unsigned long long)fkey);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(txt, 1, sizeof txt - 2, f), m;
+    fclose(f);
+    txt[n] = '\n'; txt[n + 1] = 0;
+    char mark[32] = "  prog();\n", *at, *t = txt;
+    if (*t == '@') { snprintf(mark, sizeof mark, "  // slot %d:", atoi(t + 1)); t = strchr(t, '\n') + 1; }
+    if (!(at = strstr(fsrc, mark))) { LOGW("[gfx] %s: no place \"%s\"", path, mark); return; }
+    if (*txt != '@') at += strlen(mark);
+    m = strlen(t);
+    if (strlen(fsrc) + m + 1 > sizeof fsrc) return;
+    memmove(at + m, at, strlen(at) + 1);
+    memcpy(at, t, m);
+    LOGW("[gfx] %s used", path);
+}
+
 static Prog *get_program(void) {
+    if (gfx_fpedit) {
+        gfx_fpedit = 0;
+        for (u32 k = 0; k < PROG_SLOTS; k++) if (progs[k].prog) glDeleteProgram(progs[k].prog);
+        memset(progs, 0, sizeof progs);
+    }
     // vertex program key: start + the words up to the first end bit
     u32 start = REG(NV4097_SET_TRANSFORM_PROGRAM_START) & 511, end = start;
     while (end < 511 && !(rsx_vp_ucode[end * 4 + 3] & 1)) end++;
@@ -285,6 +350,7 @@ static Prog *get_program(void) {
                 LOGW("[gfx] shader translation overflow (%s)", tag);
                 return NULL;
             }
+            if (dump_shaders) edit_fs(fkey);
             GLuint vs = compile(GL_VERTEX_SHADER, vsrc, tag), fs = compile(GL_FRAGMENT_SHADER, fsrc, tag);
             if (!vs || !fs) return NULL;
             GLuint pr = glCreateProgram();
@@ -332,6 +398,7 @@ static Prog *get_program(void) {
 // ---------------------------------------------------------------- textures
 typedef struct {
     u32 ea, fmt, w, h, pitch, remap, cube, levels;
+    u32 cs_fmt;              // cube copied from render targets: their format + 1
     u64 sum;
     GLuint tex;
     u64 used;
@@ -496,12 +563,49 @@ static void upload(GLenum target, u32 level, u32 f, int ln, u32 ea, u32 w, u32 h
     glTexImage2D(target, level, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o);
 }
 
+static u32 morton(u32 x, u32 y, u32 lw, u32 lh);
+static u32 ilog2(u32 v);
+// Before the GPU tells the CPU that it is done (label, reference): render targets in main memory go to guest memory,
+// because the game reads them there (the paint of an AC is drawn, then compressed to DXT). Targets in video memory are
+// only used as textures or copied with the 2D engine.
+void gfx_sync(void) {
+    static GLuint sf;
+    static u8 *px;
+    if (!any_dirty) return;
+    any_dirty = 0;
+    for (int k = 0; k < MAX_SURF; k++) {
+        Surf *s = &surfs[k];
+        if (!s->tex || !s->dirty) continue;
+        s->dirty = 0;
+        if ((s->fmt != 8 && s->fmt != 5) || s->w > 2048 || s->h > 2048 || (s->pitch && s->pitch < s->w * 4)) {
+            static int warned;
+            if (!warned++) LOGW("[gfx] target in main memory not written back: format 0x%x, %ux%u pitch %u", s->fmt, s->w, s->h, s->pitch);
+            continue;
+        }
+        u32 ea = rsx_ea(s->off >> 31, s->off & 0x7FFFFFFF), lw = ilog2(s->w), lh = ilog2(s->h);
+        if (!px) px = malloc(2048 * 2048 * 4);
+        if (!sf) glGenFramebuffers(1, &sf);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, sf);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, s->w, s->h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        for (u32 y = 0; y < s->h; y++)
+            for (u32 x = 0; x < s->w; x++) {
+                const u8 *o = px + (y * s->w + x) * 4;
+                u8 *g = G + ea + (s->pitch ? y * s->pitch + x * 4 : morton(x, y, lw, lh) * 4);
+                g[0] = o[3]; g[1] = o[0]; g[2] = o[1]; g[3] = o[2];
+            }
+        s->mem = surf_mem(s);
+        static u32 n;
+        if (n++ < 40) LOGI("[gfx] surface 0x%x %ux%u written to memory (pitch %u)", ea, s->w, s->h, s->pitch);
+    }
+}
+
 // copy a render target into one face of a cube map (reflection maps are drawn face by face)
 static void cube_from_surf(GLuint cube, GLenum face, u32 level, Surf *s) {
     static GLuint f2[2];
     if (!f2[0]) glGenFramebuffers(2, f2);
-    GLenum f, t, ifmt = surf_ifmt(s->fmt, &f, &t);
-    glTexImage2D(face, level, ifmt, s->w, s->h, 0, f, t, NULL);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, f2[0]);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f2[1]);
@@ -564,7 +668,11 @@ static void bind_texture(u32 u, float sc[4]) {
         u64 sum = 1469598103934665603ull;
         Surf *cs = cube && loc == 0 ? surf_find(off, 0, w, h) : NULL;
         if (cs) {
-            for (u32 k = 0; k < 6; k++) { Surf *s = surf_find(off + k * fstride, 0, w, h); if (s) { sum ^= s->used; sum *= 1099511628211ull; } }
+            for (u32 k = 0; k < 6; k++)
+                for (u32 l = 0; l < levels; l++) {
+                    Surf *s = surf_find(off + k * fstride + loff[l], 0, w >> l ? w >> l : 1, h >> l ? h >> l : 1);
+                    if (s) { sum ^= s->used; sum *= 1099511628211ull; }
+                }
         } else {
             u32 total = fstride * faces - (fstride - size), step = total / 2048 & ~3u;
             if (step < 4) step = 4;
@@ -584,12 +692,20 @@ static void bind_texture(u32 u, float sc[4]) {
             glGenTextures(1, &t->tex);
             LOGI("[gfx] texture unit %u @0x%x (%s) fmt 0x%x %ux%u pitch %u remap 0x%x%s, %u levels", u, off, loc ? "main" : "local", fmt, w, h,
                  pitch, remap, cube ? " cube" : "", levels);
-            t->ea = ea; t->fmt = fmt; t->w = w; t->h = h; t->pitch = pitch; t->remap = remap; t->cube = cube; t->levels = levels; t->sum = ~sum;
+            t->ea = ea; t->fmt = fmt; t->w = w; t->h = h; t->pitch = pitch; t->remap = remap; t->cube = cube; t->levels = levels; t->sum = ~sum; t->cs_fmt = 0;
         }
         t->used = ++use_clock;
         glBindTexture(target, t->tex);
         if (t->sum != sum) {
             t->sum = sum;
+            glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
+            if (cs && t->cs_fmt != cs->fmt + 1) {   // a level can only be a copy target when all faces and levels exist
+                GLenum tf, tt, ti = surf_ifmt(cs->fmt, &tf, &tt);
+                for (u32 k = 0; k < 6; k++)
+                    for (u32 l = 0; l < levels; l++)
+                        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + k, l, ti, w >> l ? w >> l : 1, h >> l ? h >> l : 1, 0, tf, tt, NULL);
+            }
+            t->cs_fmt = cs ? cs->fmt + 1 : 0;
             for (u32 k = 0; k < faces; k++)
                 for (u32 l = 0; l < levels; l++) {
                     u32 lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1, o = k * fstride + loff[l];
@@ -598,10 +714,9 @@ static void bind_texture(u32 u, float sc[4]) {
                     u64 t0 = plat_usec();
                     int cp = s && s->w == lw && s->h == lh;
                     if (cp) cube_from_surf(t->tex, face, l, s);
-                    else upload(face, l, f, ln, ea + o, lw, lh, img_pitch(f, ln, lw, pitch), remap);
+                    else if (!cs) upload(face, l, f, ln, ea + o, lw, lh, img_pitch(f, ln, lw, pitch), remap);
                     pt[cp ? 2 : 1] += plat_usec() - t0; pn[cp ? 2 : 1]++;
                 }
-            glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
         }
         gt = t->tex;
     }
@@ -686,7 +801,7 @@ static void set_state(void) {
 }
 
 // control word "draws": list every draw of the next frame
-volatile int gfx_list;
+
 static void list_draw(const RsxDraw *d, const Prog *p, u32 vmin, u32 vmax, u32 total) {
     static const u32 offs[2] = {NV4097_SET_SURFACE_COLOR_AOFFSET, NV4097_SET_SURFACE_ZETA_OFFSET};
     u32 fmt = REG(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT), ar = REG(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET), t = fmt & 15, sz = (fmt >> 4) & 15;
@@ -699,13 +814,52 @@ static void list_draw(const RsxDraw *d, const Prog *p, u32 vmin, u32 vmax, u32 t
          REG(NV4097_SET_BLEND_ENABLE) & 1, REG(NV4097_SET_COLOR_MASK), REG(NV4097_SET_ALPHA_TEST_ENABLE));
 }
 
+// control word "draws": the textures (with the average of level 0) and constants of the draw just listed
+static void list_inputs(const Prog *p) {
+    static GLuint lf;
+    static float px[256 * 256 * 4];
+    GLint old = 0;
+    glGetIntegerv(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &old);
+    if (!lf) glGenFramebuffers(1, &lf);
+    for (u32 u = 0; u < 16; u++) {
+        if (!(p->fp.tex_mask >> u & 1)) continue;
+        u32 base = NV4097_SET_TEXTURE_OFFSET + 0x20 * u, off = REG(base) & 0x7FFFFFFF, rect = REG(base + 0x18), fr = REG(base + 4);
+        int cube = unit_cube(u);
+        u32 w = rect >> 16, h = rect & 0xFFFF, n = w < 256 ? w : 256, m = h < 256 ? h : 256;
+        GLint t = 0;
+        glActiveTexture(GL_TEXTURE0 + u);
+        glGetIntegerv(cube ? 0x8514 : 0x8069 /* TEXTURE_BINDING_CUBE_MAP / _2D */, &t);
+        double sum[4] = {0};
+        glBindFramebuffer(GL_FRAMEBUFFER, lf);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + 2 : GL_TEXTURE_2D, t, 0);
+        int ok = n && m && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (ok) {
+            glReadPixels((w - n) / 2, (h - m) / 2, n, m, GL_RGBA, GL_FLOAT, px);
+            for (u32 k = 0; k < n * m * 4; k++) sum[k & 3] += px[k];
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        LOGW("[draw]   tex%u @0x%x/%u fmt 0x%x %ux%u remap 0x%x ctl0 0x%x%s%s%s mean %.3f %.3f %.3f %.3f%s", u, off, fr & 3, fr, w, h, REG(base + 0x10), REG(base + 12),
+             cube ? " cube" : "", unit_depth(u) ? " depth" : "", !cube && surf_find(off, 0, w, h) ? " surface" : "",
+             sum[0] / (n * m + 1e-9), sum[1] / (n * m + 1e-9), sum[2] / (n * m + 1e-9), sum[3] / (n * m + 1e-9), ok ? "" : " (unreadable)");
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, old);
+    u32 sp = REG(NV4097_SET_SHADER_PROGRAM), fea = rsx_ea((sp & 3) - 1, sp & ~3u);
+    char b[4096]; int k = 0;
+    for (u32 i = 0; i < p->fp.nconst && k < 3900; i++) {
+        float f[4];
+        for (int c = 0; c < 4; c++) { u32 w = rd32(fea + p->fp.const_off[i] + 4 * c); w = (w << 16) | (w >> 16); memcpy(&f[c], &w, 4); }
+        k += snprintf(b + k, sizeof b - k, " fc%u(%g %g %g %g)", i, f[0], f[1], f[2], f[3]);
+    }
+    if (k) LOGW("[draw]  %s", b);
+}
+
 static void draw(const RsxDraw *d) {
     if (d->indexed == 2) {
         static int once;
         if (!once++) LOGW("[gfx] inline vertex arrays not supported yet");
         return;
     }
-#define DROP(why) do { if (gfx_list == 2) LOGW("[draw] DROPPED (%s): prim %u idx %d ranges %u n %u, target sel 0x%x fmt 0x%x clip %x/%x c 0x%x z 0x%x fp 0x%x", why, \
+#define DROP(why) do { if (listing()) LOGW("[draw] DROPPED (%s): prim %u idx %d ranges %u n %u, target sel 0x%x fmt 0x%x clip %x/%x c 0x%x z 0x%x fp 0x%x", why, \
     d->prim, d->indexed, d->nranges, d->nranges ? d->count[0] : 0, REG(NV4097_SET_SURFACE_COLOR_TARGET), REG(NV4097_SET_SURFACE_FORMAT), \
     REG(NV4097_SET_SURFACE_CLIP_HORIZONTAL), REG(NV4097_SET_SURFACE_CLIP_VERTICAL), REG(NV4097_SET_SURFACE_COLOR_AOFFSET), \
     REG(NV4097_SET_SURFACE_ZETA_OFFSET), REG(NV4097_SET_SHADER_PROGRAM)); return; } while (0)
@@ -743,7 +897,7 @@ static void draw(const RsxDraw *d) {
         }
     }
     u32 nv = vmax - vmin + 1;
-    if (gfx_list == 2) list_draw(d, p, vmin, vmax, total);
+    if (listing()) list_draw(d, p, vmin, vmax, total);
     if (nv > 2000000) DROP("range");
     pn[5] += nv;
 
@@ -826,6 +980,7 @@ static void draw(const RsxDraw *d) {
         ts[u][0] = ts[u][1] = ts[u][2] = ts[u][3] = 1.0f;
         if (p->fp.tex_mask >> u & 1) bind_texture(u, ts[u]);
     }
+    if (listing()) list_inputs(p);
     if (p->l_tex_scale >= 0) glUniform4fv(p->l_tex_scale, 16, &ts[0][0]);
     v4[0] = REG(NV4097_SET_ALPHA_TEST_ENABLE) ? (float)((REG(NV4097_SET_ALPHA_FUNC) & 7) + 1) : 0.0f;
     v4[1] = (REG(NV4097_SET_ALPHA_REF) & 0xFF) / 255.0f;
@@ -883,6 +1038,8 @@ static Surf *surf_find_rect(const RsxImg *i, u32 w, u32 h, u32 *ox, u32 *oy) {
     return best;
 }
 
+int gfx_on_surface(const RsxImg *i, u32 w, u32 h) { u32 x, y; return surf_find_rect(i, w, h, &x, &y) != NULL; }
+
 // The result always lands in guest memory too: the CPU and SPUs read it back (emblems are compressed there).
 static void image_copy(const RsxImg *dst, const RsxImg *src, u32 w, u32 h, u32 bpp, u32 du, u32 dv) {
     static GLuint cfbo;
@@ -924,6 +1081,11 @@ static void image_copy(const RsxImg *dst, const RsxImg *src, u32 w, u32 h, u32 b
         glBindTexture(GL_TEXTURE_2D, s->tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    }
+    for (int k = 0; k < MAX_SURF; k++) {   // all targets over the destination: the memory changed because of this copy
+        Surf *o = &surfs[k];
+        u32 a = rsx_ea(o->off >> 31, o->off & 0x7FFFFFFF);
+        if (o->tex && !(o->fmt & 0x100) && a < dea + h * dst->pitch && dea < a + o->h * (o->pitch ? o->pitch : o->w * 4)) o->mem = surf_mem(o);
     }
 }
 
@@ -1024,6 +1186,8 @@ int gfx_init(void) {
     LOGW("[gfx] %s / %s / %s", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
     e = getenv("ACVD_DUMP_FRAMES");
     dump_every = e ? atoi(e) : 0;
+    e = getenv("ACVD_LIST_TARGET");
+    list_target = e ? strtoul(e, NULL, 0) : 0;
     dump_shaders = getenv("ACVD_DUMP_SHADERS") != NULL;
     if (dump_every) plat_mkdir("run/frames");
     plat_mkdir("run/shaders");
