@@ -18,5 +18,6 @@ typedef struct {
     u64 hash;                    // instruction words only (constants excluded)
 } FPInfo;
 // tex_dims: 2 bits per unit (1 = 1D, 2 = 2D, 3 = 3D) | cube flags in bits 32+ | depth read as color in bits 48+ ; un_mask: unnormalized units
+int rsx_split_regs(char *src, size_t cap);   // after both translators
 int rsx_fp_scan(u32 ea, FPInfo *info);
 int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPInfo *info);

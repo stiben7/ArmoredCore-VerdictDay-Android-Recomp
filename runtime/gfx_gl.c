@@ -351,6 +351,7 @@ static Prog *get_program(void) {
                 return NULL;
             }
             if (dump_shaders) edit_fs(fkey);
+            if (rsx_split_regs(vsrc, sizeof vsrc) || rsx_split_regs(fsrc, sizeof fsrc)) { LOGW("[gfx] shader registers (%s)", tag); return NULL; }
             GLuint vs = compile(GL_VERTEX_SHADER, vsrc, tag), fs = compile(GL_FRAGMENT_SHADER, fsrc, tag);
             if (!vs || !fs) return NULL;
             GLuint pr = glCreateProgram();
@@ -1051,6 +1052,27 @@ static void image_copy(const RsxImg *dst, const RsxImg *src, u32 w, u32 h, u32 b
     if (need > cap) { cap = need; in = realloc(in, cap); out = realloc(out, cap); }
     u32 dea = rsx_ea(dst->loc, dst->off) + dst->y * dst->pitch + dst->x * bpp;
     Surf *s = bpp == 4 ? surf_find_rect(src, sw, sh, &x, &y) : NULL;
+    static u32 ncp;
+    if (ncp++ < 60) LOGI("[gfx] image copy %u:0x%x (%u %u) %ux%u%s -> %u:0x%x (%u %u) %ux%u bpp %u", src->loc, src->off, src->x, src->y, sw, sh,
+                         s ? " target" : "", dst->loc, dst->off, dst->x, dst->y, w, h, bpp);
+    if (s && !dst->loc && w * h > 512 * 512) {   // large pictures within video memory stay on the GPU: reading them back waits for the whole frame
+        u32 dx = 0, dy = 0;
+        Surf *d = surf_find_rect(dst, w, h, &dx, &dy);
+        if (!d) { d = surf_get(dst->off + dst->y * dst->pitch + dst->x * 4, w, h, 8); d->pitch = dst->pitch; d->mem = surf_mem(d); }
+        if (d != s) {
+            static GLuint bf[2];
+            if (!bf[0]) glGenFramebuffers(2, bf);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, bf[0]);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bf[1]);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->tex, 0);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(1, 1, 1, 1);
+            glBlitFramebuffer(x, y, x + sw, y + sh, dx, dy, dx + w, dy + h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            d->used = ++use_clock;
+            return;
+        }
+    }
     if (s && s->fmt != 0xB && s->fmt != 0xC && s->fmt != 0xD) {
         if (!cfbo) glGenFramebuffers(1, &cfbo);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, cfbo);

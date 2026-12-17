@@ -229,9 +229,7 @@ int rsx_vp_translate(const u32 *ucode, u32 start, char *out, size_t cap, u32 *in
            "  return vec4(e, a / exp2(e), log2(a), 1.0); }\n"
            "vec4 vlit(vec4 s) { float d = max(s.x, 0.0); float sp = max(s.y, 0.0); float p = clamp(s.w, -127.9961, 127.9961);\n"
            "  return vec4(1.0, d, d > 0.0 ? exp2(p * log2(max(sp, 1e-30))) : 0.0, 1.0); }\n");
-    bp(&b, "void main() {\n  vec4 r[64]; for (int k = 0; k < 64; k++) r[k] = vec4(0.0);\n"
-           "  vec4 o[16]; for (int k = 0; k < 16; k++) o[k] = vec4(0.0, 0.0, 0.0, 1.0);\n"
-           "  ivec4 a[2]; a[0] = ivec4(0); a[1] = ivec4(0);\n  vec4 cc[2]; cc[0] = vec4(0.0); cc[1] = vec4(0.0);\n");
+    bp(&b, "void main() {\n//REGS\n");
     if (!flow) {
         for (u32 pc = start; pc <= maxpc; pc++) {
             if (!seen[pc]) continue;

@@ -123,7 +123,7 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
        info->nconst ? info->nconst : 1);
     for (u32 u = 0; u < 16; u++)
         if (info->tex_mask >> u & 1) bp(&b, "uniform %s tex%u;\n", tex_sampler(tex_dims, u), u);
-    bp(&b, "vec4 r[64]; vec4 h[96]; vec4 cc[2]; vec4 wpos; vec4 facing;\n");
+    bp(&b, "//REGS\nvec4 wpos; vec4 facing;\n");
     bp(&b, "uint pk(vec4 v, float lo, float hi, float sc) { uvec4 u = uvec4(clamp(v, lo, hi) * sc + (lo < 0.0 ? 0.0 : 0.5));\n"
            "  return (u.x & 255u) | ((u.y & 255u) << 8) | ((u.z & 255u) << 16) | ((u.w & 255u) << 24); }\n"
            "vec4 upb(float f) { uint u = floatBitsToUint(f);\n"
@@ -297,8 +297,8 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
 
     // main: inputs, run, outputs (32-bit exports from R0/R2/R3/R4, else H0/H4/H6/H8), depth from R1.z / H2.z
     int r32 = (ctrl & 0x40) != 0;
-    bp(&b, "void main() {\n  for (int k = 0; k < 64; k++) r[k] = vec4(0.0);\n  for (int k = 0; k < 96; k++) h[k] = vec4(0.0);\n"
-           "  cc[0] = vec4(0.0); cc[1] = vec4(0.0);\n  wpos = gl_FragCoord;\n  facing = vec4(gl_FrontFacing ? 1.0 : -1.0);\n"
+    bp(&b, "void main() {\n"
+           "  wpos = gl_FragCoord;\n  facing = vec4(gl_FrontFacing ? 1.0 : -1.0);\n"
            "  prog();\n");
     if (r32) bp(&b, "  ocol0 = r[0]; ocol1 = r[2]; ocol2 = r[3]; ocol3 = r[4];\n");
     else bp(&b, "  ocol0 = h[0]; ocol1 = h[4]; ocol2 = h[6]; ocol3 = h[8];\n");
@@ -309,4 +309,42 @@ int rsx_fp_translate(u32 ea, u32 ctrl, u64 tex_dims, char *out, size_t cap, FPIn
            "    f == 6 ? a >= rf : true; if (!pass) discard; }\n");
     bp(&b, "}\n");
     return b.n + 1 >= cap ? -1 : 0;
+}
+
+// Registers as single variables instead of arrays: r[4] -> r4, with a declaration of the used ones at the line "//REGS".
+// Mobile compilers (Adreno) keep arrays in slow memory: one frame of the World Menu took 900 ms on the GPU.
+int rsx_split_regs(char *src, size_t cap) {
+    static const char *nm[5] = {"r", "h", "cc", "o", "a"};
+    static const char *type[5] = {"vec4", "vec4", "vec4", "vec4", "ivec4"};
+    static const char *init[5] = {"vec4(0.0)", "vec4(0.0)", "vec4(0.0)", "vec4(0.0, 0.0, 0.0, 1.0)", "ivec4(0)"};
+    unsigned char used[5][128] = {{0}};
+    char *in = src, *out = src, prev = ' ';
+    while (*in) {
+        int k = -1;
+        if (!((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_'))
+            for (k = 4; k >= 0; k--) {
+                size_t l = strlen(nm[k]);
+                if (!strncmp(in, nm[k], l) && in[l] == '[' && in[l + 1] >= '0' && in[l + 1] <= '9') break;
+            }
+        if (k < 0) { prev = *out++ = *in++; continue; }
+        in += strlen(nm[k]) + 1;
+        unsigned n = 0;
+        while (*in >= '0' && *in <= '9') n = n * 10 + (*in++ - '0');
+        if (*in != ']' || n > 127) return -1;
+        in++;
+        used[k][n] = 1;
+        out += sprintf(out, "%s%u", nm[k], n);   // always shorter than what was read
+        prev = '0';
+    }
+    *out = 0;
+    char d[8192], *at = strstr(src, "//REGS\n");
+    size_t n = 0;
+    if (!at) return -1;
+    for (int k = 0; k < 5; k++)
+        for (int i = 0; i < 128; i++)
+            if (used[k][i]) n += snprintf(d + n, sizeof d - n, "%s %s%d = %s;\n", type[k], nm[k], i, init[k]);
+    if (strlen(src) + n + 1 > cap) return -1;
+    memmove(at + n, at + 7, strlen(at + 7) + 1);
+    memcpy(at, d, n);
+    return 0;
 }
